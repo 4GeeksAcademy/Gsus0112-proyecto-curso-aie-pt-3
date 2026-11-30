@@ -1,3 +1,10 @@
+import { track } from '../services/telemetry';
+import {
+  extractJwtSessionAgeSec,
+  extractWarehouseFilterFromPath,
+  normalizeRouteTemplate,
+} from './telemetryFormatters';
+
 const TOKEN_STORAGE_KEY = 'trackflow_token';
 const LOGIN_PATH = '/login';
 
@@ -57,6 +64,7 @@ export async function fetchWithAuth(path: string, init: RequestInit = {}): Promi
     headers.set('Authorization', `Bearer ${token}`);
   }
 
+  const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
   let response: Response;
   try {
     response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
@@ -67,10 +75,45 @@ export async function fetchWithAuth(path: string, init: RequestInit = {}): Promi
     throw new Error('No se pudo conectar con el servidor. Comprueba tu conexión e inténtalo de nuevo.');
   }
 
+  const elapsedMs =
+    Math.round(
+      Math.max(0, (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt) *
+        100,
+    ) / 100;
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (
+    (method === 'GET' ||
+      method === 'POST' ||
+      method === 'PUT' ||
+      method === 'PATCH' ||
+      method === 'DELETE') &&
+    (method !== 'GET' || elapsedMs >= 200 || response.status >= 400 || Math.random() < 0.25)
+  ) {
+    const rawCache = response.headers?.get?.('X-Cache')?.toLowerCase();
+    const cacheStatus = rawCache === 'hit' ? 'hit' : rawCache === 'miss' ? 'miss' : 'bypass';
+    track('api_latency_recorded', {
+      http_method: method,
+      route_template: normalizeRouteTemplate(path),
+      status_code: response.status,
+      duration_ms: elapsedMs,
+      cache_status: cacheStatus,
+      warehouse_filter: extractWarehouseFilterFromPath(path),
+    });
+  }
+
   if (response.status === 401) {
+    const isOutsideLogin =
+      typeof window !== 'undefined' && window.location.pathname !== LOGIN_PATH;
+    if (isOutsideLogin) {
+      track('session_expired', {
+        interrupted_route: normalizeRouteTemplate(window.location.pathname || '/'),
+        failed_api_path: normalizeRouteTemplate(path),
+        session_age_sec: extractJwtSessionAgeSec(token),
+      });
+    }
     clearToken();
     // Avoids a reload loop if the login page itself triggers a 401.
-    if (typeof window !== 'undefined' && window.location.pathname !== LOGIN_PATH) {
+    if (isOutsideLogin) {
       window.location.href = LOGIN_PATH;
     }
   }

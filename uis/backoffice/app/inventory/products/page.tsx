@@ -9,9 +9,11 @@ import {
   StockLevelBadge,
   WarehouseBadge,
 } from '@/src/components/InventoryShell';
+import { useAuth } from '@/src/contexts/AuthContext';
 import {
   CATEGORY_LABELS,
   CRITICAL_STOCK_THRESHOLD,
+  InventoryApiError,
   LOW_STOCK_THRESHOLD,
   WAREHOUSE_LABELS,
   classifyStockLevel,
@@ -19,6 +21,12 @@ import {
   fetchInventoryProducts,
 } from '@/src/lib/inventory';
 import type { SKUCategory, SKUItem, WarehouseCode } from '@/src/lib/inventory';
+import { track } from '@/src/services/telemetry';
+import {
+  toCanonicalWarehouse,
+  toClientSlug,
+  toCountryByWarehouse,
+} from '@/src/utils/telemetryFormatters';
 
 /**
  * Umbrales de nivel de stock aplicados en el catálogo de TrackFlow:
@@ -27,6 +35,7 @@ import type { SKUCategory, SKUItem, WarehouseCode } from '@/src/lib/inventory';
  * - Saludable (`healthy`): `current_stock > 50` unidades -> Indicador esmeralda (`🟢 Stock saludable`).
  */
 export default function InventoryProductsPage(): ReactElement {
+  const { user } = useAuth();
   const [products, setProducts] = useState<SKUItem[]>([]);
   const [warehouseFilter, setWarehouseFilter] = useState<WarehouseCode | 'ALL'>('ALL');
   const [categoryFilter, setCategoryFilter] = useState<SKUCategory | 'ALL'>('ALL');
@@ -46,6 +55,14 @@ export default function InventoryProductsPage(): ReactElement {
   const [newClientName, setNewClientName] = useState('');
   const [newCategory, setNewCategory] = useState<SKUCategory>('fashion');
   const [newWarehouse, setNewWarehouse] = useState<WarehouseCode>('LA');
+
+  const [policyFeedback, setPolicyFeedback] = useState<{
+    tone: 'warning' | 'discrepancy' | 'ok';
+    message: string;
+    skuId?: number;
+  } | null>(null);
+  const [auditProductId, setAuditProductId] = useState<number | null>(null);
+  const [auditPhysicalCount, setAuditPhysicalCount] = useState<string>('');
 
   useEffect(() => {
     const controller = new AbortController();
@@ -127,6 +144,15 @@ export default function InventoryProductsPage(): ReactElement {
         category: newCategory,
         warehouse: newWarehouse,
       });
+      track('product_created', {
+        warehouse: toCanonicalWarehouse(created.warehouse),
+        country: toCountryByWarehouse(created.warehouse),
+        client_id: toClientSlug(created.client_name),
+        product_id: created.sku,
+        product_category: created.category,
+        quantity: 0,
+        sku_db_id: created.id,
+      });
       setCreateSuccess(
         `SKU "${created.sku}" (${created.name}) registrado en ${created.warehouse} con stock inicial 0.`,
       );
@@ -136,6 +162,19 @@ export default function InventoryProductsPage(): ReactElement {
       setShowCreateForm(false);
       setReloadKey((prev) => prev + 1);
     } catch (err: unknown) {
+      const httpStatus =
+        err instanceof InventoryApiError &&
+        (err.status === 400 || err.status === 409 || err.status === 422)
+          ? err.status
+          : 422;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(newWarehouse),
+        product_id: newSku.trim().toUpperCase() || 'UNKNOWN_SKU',
+        order_movement_type: 'product_catalog',
+        failed_field: httpStatus === 409 ? 'sku' : 'payload',
+        error_code: httpStatus === 409 ? 'duplicate_sku' : 'catalog_validation_error',
+        http_status: httpStatus,
+      });
       setCreateError(
         err instanceof Error
           ? err.message
@@ -144,6 +183,69 @@ export default function InventoryProductsPage(): ReactElement {
     } finally {
       setCreating(false);
     }
+  }
+
+  function handleDirectStockEditAttempt(product: SKUItem): void {
+    track('direct_stock_edit_rejected', {
+      warehouse: toCanonicalWarehouse(product.warehouse),
+      country: toCountryByWarehouse(product.warehouse),
+      client_id: toClientSlug(product.client_name),
+      product_id: product.sku,
+      product_category: product.category,
+      quantity: product.current_stock,
+      attempted_endpoint: `/inventory/products/${product.id}`,
+      http_method: 'PATCH',
+      rejected_field: 'current_stock',
+      actor_role: user?.role ?? 'user',
+    });
+    setPolicyFeedback({
+      tone: 'warning',
+      skuId: product.id,
+      message: `Edición directa rechazada para ${product.sku}: por regla de auditoría de TrackFlow, el stock no puede editarse manualmente. Registra una Orden de Entrada o Salida trazable a tu usuario.`,
+    });
+  }
+
+  function handleVerifyPhysicalCount(product: SKUItem, event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    const parsedActual = Number(auditPhysicalCount);
+    if (!Number.isInteger(parsedActual) || parsedActual < 0) {
+      return;
+    }
+
+    const systemStock = Math.max(0, product.current_stock);
+    if (parsedActual === systemStock) {
+      setPolicyFeedback({
+        tone: 'ok',
+        skuId: product.id,
+        message: `Conteo cíclico verificado para ${product.sku} en ${product.warehouse}: ${parsedActual} uds. coinciden con el sistema.`,
+      });
+      setAuditProductId(null);
+      setAuditPhysicalCount('');
+      return;
+    }
+
+    const diff = Math.abs(parsedActual - systemStock);
+    const direction = parsedActual < systemStock ? 'shortage' : 'surplus';
+    track('inventory_discrepancy_detected', {
+      warehouse: toCanonicalWarehouse(product.warehouse),
+      country: toCountryByWarehouse(product.warehouse),
+      client_id: toClientSlug(product.client_name),
+      product_id: product.sku,
+      product_category: product.category,
+      quantity: diff,
+      system_stock: systemStock,
+      actual_stock: parsedActual,
+      discrepancy_direction: direction,
+      detection_source: 'cycle_count',
+      incident_id: null,
+    });
+    setPolicyFeedback({
+      tone: 'discrepancy',
+      skuId: product.id,
+      message: `Discrepancia detectada en ${product.sku} (${product.warehouse}): sistema=${systemStock} uds., conteo físico=${parsedActual} uds. (${direction === 'shortage' ? 'faltante' : 'sobrante'} de ${diff} uds.).`,
+    });
+    setAuditProductId(null);
+    setAuditPhysicalCount('');
   }
 
   return (
@@ -219,6 +321,30 @@ export default function InventoryProductsPage(): ReactElement {
           className="mb-6 rounded-xl border-l-4 border-emerald-600 bg-emerald-50 p-4 text-sm text-emerald-900 shadow-xs"
         >
           <p className="font-semibold">{createSuccess}</p>
+        </div>
+      )}
+
+      {policyFeedback && (
+        <div
+          role={policyFeedback.tone === 'ok' ? 'status' : 'alert'}
+          className={`mb-6 rounded-xl border-l-4 p-4 text-sm shadow-xs ${
+            policyFeedback.tone === 'ok'
+              ? 'border-emerald-600 bg-emerald-50 text-emerald-950'
+              : policyFeedback.tone === 'discrepancy'
+                ? 'border-red-600 bg-red-50 text-red-950'
+                : 'border-amber-600 bg-amber-50 text-amber-950'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="font-semibold">{policyFeedback.message}</p>
+            <button
+              type="button"
+              onClick={() => setPolicyFeedback(null)}
+              className="text-xs font-bold underline"
+            >
+              Cerrar aviso
+            </button>
+          </div>
         </div>
       )}
 
@@ -464,7 +590,17 @@ export default function InventoryProductsPage(): ReactElement {
                       <WarehouseBadge warehouse={product.warehouse} />
                     </td>
                     <td className="p-3.5">
-                      <StockLevelBadge currentStock={product.current_stock} />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StockLevelBadge currentStock={product.current_stock} />
+                        <button
+                          type="button"
+                          onClick={() => handleDirectStockEditAttempt(product)}
+                          title="Intentar edición manual de stock (bloqueado por política)"
+                          className="rounded-md border border-slate-300 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-600 transition hover:border-amber-400 hover:bg-amber-50 hover:text-amber-900"
+                        >
+                          🔒 Editar stock
+                        </button>
+                      </div>
                     </td>
                     <td className="p-3.5">
                       <div className="flex flex-wrap items-center gap-2">
@@ -480,7 +616,51 @@ export default function InventoryProductsPage(): ReactElement {
                         >
                           📤 Crear orden de salida
                         </Link>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (auditProductId === product.id) {
+                              setAuditProductId(null);
+                              setAuditPhysicalCount('');
+                            } else {
+                              setAuditProductId(product.id);
+                              setAuditPhysicalCount(String(product.current_stock));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
+                        >
+                          📋 Auditar conteo
+                        </button>
                       </div>
+                      {auditProductId === product.id && (
+                        <form
+                          onSubmit={(e) => handleVerifyPhysicalCount(product, e)}
+                          className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2"
+                        >
+                          <label
+                            htmlFor={`audit-count-${product.id}`}
+                            className="text-xs font-semibold text-slate-700"
+                          >
+                            Conteo físico real:
+                          </label>
+                          <input
+                            id={`audit-count-${product.id}`}
+                            type="number"
+                            min={0}
+                            step={1}
+                            required
+                            value={auditPhysicalCount}
+                            onChange={(e) => setAuditPhysicalCount(e.target.value)}
+                            className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-mono text-slate-900"
+                          />
+                          <button
+                            type="submit"
+                            className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-semibold text-white hover:bg-slate-800"
+                          >
+                            Verificar
+                          </button>
+                        </form>
+                      )}
                     </td>
                   </tr>
                 ))

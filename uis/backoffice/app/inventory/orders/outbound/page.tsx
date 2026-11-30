@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 
 import {
@@ -12,8 +12,10 @@ import {
 } from '@/src/components/InventoryShell';
 import {
   CATEGORY_LABELS,
+  CRITICAL_STOCK_THRESHOLD,
   EXIT_TYPE_LABELS,
   InventoryApiError,
+  LOW_STOCK_THRESHOLD,
   WAREHOUSE_LABELS,
   createOutboundOrder,
   fetchInventoryProductById,
@@ -26,6 +28,12 @@ import type {
   StockExitItem,
   WarehouseCode,
 } from '@/src/lib/inventory';
+import { track } from '@/src/services/telemetry';
+import {
+  toCanonicalWarehouse,
+  toClientSlug,
+  toCountryByWarehouse,
+} from '@/src/utils/telemetryFormatters';
 
 function OutboundOrderFormContent(): ReactElement {
   const searchParams = useSearchParams();
@@ -53,6 +61,37 @@ function OutboundOrderFormContent(): ReactElement {
     productName: string;
     skuCode: string;
   } | null>(null);
+
+  const enteredAtRef = useRef<number>(Date.now());
+  const touchedFieldsRef = useRef<Set<string>>(new Set());
+  const lastFieldRef = useRef<string>('sku_id');
+  const hadValidationErrorRef = useRef<boolean>(false);
+  const submittedSuccessRef = useRef<boolean>(false);
+  const warehouseRef = useRef<WarehouseCode>(warehouse);
+  warehouseRef.current = warehouse;
+
+  function markFieldTouched(fieldName: string): void {
+    submittedSuccessRef.current = false;
+    touchedFieldsRef.current.add(fieldName);
+    lastFieldRef.current = fieldName;
+  }
+
+  useEffect(() => {
+    const enteredAt = enteredAtRef.current;
+    const touchedSet = touchedFieldsRef.current;
+    return () => {
+      if (touchedSet.size > 0 && !submittedSuccessRef.current) {
+        track('inventory_order_form_abandoned', {
+          order_movement_type: 'outbound',
+          warehouse: toCanonicalWarehouse(warehouseRef.current),
+          fields_touched_count: Math.min(20, touchedSet.size),
+          last_field_interacted: lastFieldRef.current,
+          had_validation_error: hadValidationErrorRef.current,
+          time_spent_ms: Math.max(0, Date.now() - enteredAt),
+        });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -150,6 +189,7 @@ function OutboundOrderFormContent(): ReactElement {
   const exceedsAvailableStock = activeProduct !== null && parsedQuantity > availableStock;
 
   function handleSelectProduct(newSkuId: string): void {
+    markFieldTouched('sku_id');
     setSelectedSkuId(newSkuId);
     setSubmitError(null);
     setQuantityApiError(null);
@@ -160,6 +200,7 @@ function OutboundOrderFormContent(): ReactElement {
   }
 
   function handleExitTypeChange(newType: ExitType): void {
+    markFieldTouched('exit_type');
     setExitType(newType);
     setSubmitError(null);
     if (newType === 'loss') {
@@ -175,18 +216,38 @@ function OutboundOrderFormContent(): ReactElement {
 
     const parsedSkuId = Number(selectedSkuId);
     const qtyNumber = Number(quantity);
+    const skuCodeForTelemetry = activeProduct?.sku ?? (selectedSkuId || 'UNSELECTED');
 
     if (!Number.isInteger(parsedSkuId) || parsedSkuId <= 0) {
+      hadValidationErrorRef.current = true;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'outbound',
+        failed_field: 'sku_id',
+        error_code: 'invalid_sku',
+        http_status: 422,
+      });
       setSubmitError('Selecciona un producto (SKU) válido.');
       return;
     }
     if (!Number.isInteger(qtyNumber) || qtyNumber <= 0) {
+      hadValidationErrorRef.current = true;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'outbound',
+        failed_field: 'quantity',
+        error_code: 'invalid_quantity',
+        http_status: 422,
+      });
       setQuantityApiError('La cantidad de salida (`quantity`) debe ser un entero mayor a 0.');
       setSubmitError('La cantidad de salida (`quantity`) debe ser un entero mayor a 0.');
       return;
     }
 
     setSubmitting(true);
+    const previousStockSnapshot = Math.max(0, availableStock);
     try {
       const exitRecord = await createOutboundOrder({
         sku_id: parsedSkuId,
@@ -197,10 +258,57 @@ function OutboundOrderFormContent(): ReactElement {
         warehouse,
       });
 
+      const resultingStock = Math.max(0, previousStockSnapshot - exitRecord.quantity);
+      const canonicalWh = toCanonicalWarehouse(exitRecord.warehouse);
+      const countryCode = toCountryByWarehouse(exitRecord.warehouse);
+      const clientSlug = toClientSlug(activeProduct?.client_name ?? 'unknown_client');
+      const productSku = activeProduct?.sku ?? String(parsedSkuId);
+      const productCategory = activeProduct?.category ?? 'fashion';
+      const orderId = `OUT-${exitRecord.id}`;
+
+      // OBLIGATORIO BRIEFING #2: excluye deliberadamente tracking_number, carrier y PII de destinatario B2C
+      track('outbound_order_created', {
+        warehouse: canonicalWh,
+        country: countryCode,
+        client_id: clientSlug,
+        product_id: productSku,
+        product_category: productCategory,
+        quantity: exitRecord.quantity,
+        order_id: orderId,
+        exit_reason: exitRecord.exit_type,
+        resulting_stock: resultingStock,
+      });
+
+      // OBLIGATORIO BRIEFING #3: alerta de umbral mínimo cuando el stock cae a <= 50 unidades
+      if (resultingStock <= LOW_STOCK_THRESHOLD) {
+        const severity =
+          resultingStock === 0
+            ? 'stockout'
+            : resultingStock <= CRITICAL_STOCK_THRESHOLD
+              ? 'critical'
+              : 'low';
+        track('stock_threshold_triggered', {
+          warehouse: canonicalWh,
+          country: countryCode,
+          client_id: clientSlug,
+          product_id: productSku,
+          product_category: productCategory,
+          quantity: resultingStock,
+          previous_stock: previousStockSnapshot,
+          threshold_quantity: LOW_STOCK_THRESHOLD,
+          severity,
+          trigger_order_id: orderId,
+        });
+      }
+
+      submittedSuccessRef.current = true;
+      touchedFieldsRef.current.clear();
+      hadValidationErrorRef.current = false;
+
       setCreatedExit({
         exit: exitRecord,
         productName: activeProduct?.name ?? `SKU #${parsedSkuId}`,
-        skuCode: activeProduct?.sku ?? String(parsedSkuId),
+        skuCode: productSku,
       });
 
       // Limpiar campos del formulario y refrescar el stock disponible tras el éxito
@@ -208,6 +316,7 @@ function OutboundOrderFormContent(): ReactElement {
       setTrackingNumber('');
       setReloadKey((prev) => prev + 1);
     } catch (err: unknown) {
+      hadValidationErrorRef.current = true;
       const message =
         err instanceof Error
           ? err.message
@@ -217,6 +326,47 @@ function OutboundOrderFormContent(): ReactElement {
       // Si la API devuelve HTTP 400 (p. ej. stock insuficiente), mostrarlo inline junto al campo de cantidad
       if (err instanceof InventoryApiError && err.status === 400) {
         setQuantityApiError(message);
+        if (qtyNumber > previousStockSnapshot || /stock insuficiente/i.test(message)) {
+          const otherWarehouse: WarehouseCode = warehouse === 'LA' ? 'ZGZ' : 'LA';
+          const otherStock = Math.max(
+            0,
+            getAvailableStockForWarehouse(activeProduct, otherWarehouse),
+          );
+          track('outbound_stock_insufficient_rejected', {
+            warehouse: toCanonicalWarehouse(warehouse),
+            country: toCountryByWarehouse(warehouse),
+            client_id: toClientSlug(activeProduct?.client_name ?? 'unknown_client'),
+            product_id: skuCodeForTelemetry,
+            product_category: activeProduct?.category ?? 'fashion',
+            quantity: qtyNumber,
+            available_stock: previousStockSnapshot,
+            deficit_quantity: Math.max(1, qtyNumber - previousStockSnapshot),
+            other_warehouse_stock: otherStock,
+          });
+        } else {
+          track('inventory_order_validation_failed', {
+            warehouse: toCanonicalWarehouse(warehouse),
+            product_id: skuCodeForTelemetry,
+            order_movement_type: 'outbound',
+            failed_field: 'tracking_number',
+            error_code: 'outbound_business_rule_error',
+            http_status: 400,
+          });
+        }
+      } else {
+        const httpStatus =
+          err instanceof InventoryApiError &&
+          (err.status === 400 || err.status === 409 || err.status === 422)
+            ? err.status
+            : 422;
+        track('inventory_order_validation_failed', {
+          warehouse: toCanonicalWarehouse(warehouse),
+          product_id: skuCodeForTelemetry,
+          order_movement_type: 'outbound',
+          failed_field: 'payload',
+          error_code: 'outbound_validation_error',
+          http_status: httpStatus,
+        });
       }
     } finally {
       setSubmitting(false);
@@ -381,6 +531,7 @@ function OutboundOrderFormContent(): ReactElement {
                 id="outbound-warehouse"
                 value={warehouse}
                 onChange={(e) => {
+                  markFieldTouched('warehouse');
                   setWarehouse(e.target.value as WarehouseCode);
                   setQuantityApiError(null);
                   setSubmitError(null);
@@ -409,6 +560,7 @@ function OutboundOrderFormContent(): ReactElement {
                 aria-describedby="outbound-quantity-feedback"
                 value={quantity}
                 onChange={(e) => {
+                  markFieldTouched('quantity');
                   setQuantity(e.target.value);
                   setQuantityApiError(null);
                 }}
@@ -488,7 +640,10 @@ function OutboundOrderFormContent(): ReactElement {
                 required={exitType === 'dispatch'}
                 disabled={exitType === 'loss'}
                 value={exitType === 'loss' ? '' : trackingNumber}
-                onChange={(e) => setTrackingNumber(e.target.value)}
+                onChange={(e) => {
+                  markFieldTouched('tracking_number');
+                  setTrackingNumber(e.target.value);
+                }}
                 placeholder={
                   exitType === 'dispatch'
                     ? 'Ej. 1Z999AA10123456784 o ESMRW0098451203'

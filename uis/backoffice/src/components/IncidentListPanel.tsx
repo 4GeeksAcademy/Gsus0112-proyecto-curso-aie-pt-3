@@ -8,6 +8,7 @@ import {
   fetchIncidents,
   updateIncidentStatusRequest,
 } from '../services/incidentsApi';
+import { track } from '../services/telemetry';
 import {
   ALLOWED_STATUS_TRANSITIONS,
   BRANCH_LABELS,
@@ -129,7 +130,30 @@ export function IncidentListPanel({
     setUpdatingIds((prev) => ({ ...prev, [incident.id]: true }));
 
     try {
+      const referenceIso =
+        (incident as Incident & { updated_at?: string }).updated_at ?? incident.created_at;
+      const parsedRefMs = Date.parse(referenceIso);
+      const timeInPreviousSec = Number.isFinite(parsedRefMs)
+        ? Math.max(0, Math.round((Date.now() - parsedRefMs) / 1000))
+        : 0;
+
       const updated = await updateIncidentStatusRequest(incident.id, nextStatus);
+      if (
+        (previousStatus === 'open' || previousStatus === 'in_progress') &&
+        (updated.status === 'in_progress' ||
+          updated.status === 'resolved' ||
+          updated.status === 'discarded')
+      ) {
+        track('incident_status_transitioned', {
+          incident_id: updated.id,
+          category: updated.category,
+          branch: updated.branch,
+          previous_status: previousStatus,
+          new_status: updated.status,
+          time_in_previous_status_sec: timeInPreviousSec,
+          is_terminal: updated.status === 'resolved' || updated.status === 'discarded',
+        });
+      }
       setIncidents((prev) =>
         prev.map((item) => (item.id === incident.id ? updated : item)),
       );

@@ -61,3 +61,43 @@ export function mapPathnameToSectionId(
   if (hash === '#incidencias') return 'incidencias';
   return 'resumen';
 }
+
+export function extractWarehouseFilterFromPath(
+  rawPath: string,
+): 'los_angeles' | 'zaragoza' | 'all' | null {
+  const queryIndex = rawPath.indexOf('?');
+  if (queryIndex !== -1) {
+    const params = new URLSearchParams(rawPath.slice(queryIndex + 1));
+    const wh = params.get('warehouse')?.toUpperCase();
+    if (wh === 'LA' || wh === 'LOS_ANGELES') return 'los_angeles';
+    if (wh === 'ZGZ' || wh === 'ZARAGOZA') return 'zaragoza';
+  }
+  if (rawPath.startsWith('/inventory/products') || rawPath.startsWith('/inventory/orders')) {
+    return 'all';
+  }
+  return null;
+}
+
+export function extractJwtSessionAgeSec(token: string | null): number | null {
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length < 2 || !parts[1]) return null;
+  try {
+    const normalized = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+    const json =
+      typeof atob === 'function'
+        ? atob(padded)
+        : typeof Buffer !== 'undefined'
+          ? Buffer.from(padded, 'base64').toString('utf-8')
+          : null;
+    if (!json) return null;
+    const payload = JSON.parse(json) as { iat?: unknown };
+    if (typeof payload.iat === 'number' && Number.isFinite(payload.iat)) {
+      return Math.max(0, Math.floor(Date.now() / 1000 - payload.iat));
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

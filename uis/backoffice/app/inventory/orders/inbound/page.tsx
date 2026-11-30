@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
-import { Suspense, useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 
 import {
@@ -12,12 +12,19 @@ import {
 } from '@/src/components/InventoryShell';
 import {
   CATEGORY_LABELS,
+  InventoryApiError,
   WAREHOUSE_LABELS,
   createInboundOrder,
   fetchInventoryProducts,
   getAvailableStockForWarehouse,
 } from '@/src/lib/inventory';
 import type { SKUItem, StockEntryItem, WarehouseCode } from '@/src/lib/inventory';
+import { track } from '@/src/services/telemetry';
+import {
+  toCanonicalWarehouse,
+  toClientSlug,
+  toCountryByWarehouse,
+} from '@/src/utils/telemetryFormatters';
 
 function InboundOrderFormContent(): ReactElement {
   const searchParams = useSearchParams();
@@ -40,6 +47,37 @@ function InboundOrderFormContent(): ReactElement {
     productName: string;
     skuCode: string;
   } | null>(null);
+
+  const enteredAtRef = useRef<number>(Date.now());
+  const touchedFieldsRef = useRef<Set<string>>(new Set());
+  const lastFieldRef = useRef<string>('sku_id');
+  const hadValidationErrorRef = useRef<boolean>(false);
+  const submittedSuccessRef = useRef<boolean>(false);
+  const warehouseRef = useRef<WarehouseCode>(warehouse);
+  warehouseRef.current = warehouse;
+
+  function markFieldTouched(fieldName: string): void {
+    submittedSuccessRef.current = false;
+    touchedFieldsRef.current.add(fieldName);
+    lastFieldRef.current = fieldName;
+  }
+
+  useEffect(() => {
+    const enteredAt = enteredAtRef.current;
+    const touchedSet = touchedFieldsRef.current;
+    return () => {
+      if (touchedSet.size > 0 && !submittedSuccessRef.current) {
+        track('inventory_order_form_abandoned', {
+          order_movement_type: 'inbound',
+          warehouse: toCanonicalWarehouse(warehouseRef.current),
+          fields_touched_count: Math.min(20, touchedSet.size),
+          last_field_interacted: lastFieldRef.current,
+          had_validation_error: hadValidationErrorRef.current,
+          time_spent_ms: Math.max(0, Date.now() - enteredAt),
+        });
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -94,6 +132,7 @@ function InboundOrderFormContent(): ReactElement {
   );
 
   function handleSelectProduct(newSkuId: string): void {
+    markFieldTouched('sku_id');
     setSelectedSkuId(newSkuId);
     setSubmitError(null);
     const match = products.find((item) => String(item.id) === newSkuId);
@@ -109,16 +148,44 @@ function InboundOrderFormContent(): ReactElement {
 
     const parsedSkuId = Number(selectedSkuId);
     const parsedQuantity = Number(quantity);
+    const skuCodeForTelemetry = selectedProduct?.sku ?? (selectedSkuId || 'UNSELECTED');
 
     if (!Number.isInteger(parsedSkuId) || parsedSkuId <= 0) {
+      hadValidationErrorRef.current = true;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'inbound',
+        failed_field: 'sku_id',
+        error_code: 'invalid_sku',
+        http_status: 422,
+      });
       setSubmitError('Selecciona un producto (SKU) válido de la lista.');
       return;
     }
     if (!Number.isInteger(parsedQuantity) || parsedQuantity <= 0) {
+      hadValidationErrorRef.current = true;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'inbound',
+        failed_field: 'quantity',
+        error_code: 'invalid_quantity',
+        http_status: 422,
+      });
       setSubmitError('La cantidad recibida (`quantity`) debe ser un número entero mayor a 0.');
       return;
     }
     if (!reference.trim()) {
+      hadValidationErrorRef.current = true;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'inbound',
+        failed_field: 'reference',
+        error_code: 'missing_reference',
+        http_status: 422,
+      });
       setSubmitError(
         'Ingresa el código de referencia de recepción o pedido de compra (`reference`, ej. PO-2024-0098).',
       );
@@ -134,6 +201,22 @@ function InboundOrderFormContent(): ReactElement {
         warehouse,
       });
 
+      track('inbound_order_created', {
+        warehouse: toCanonicalWarehouse(entry.warehouse),
+        country: toCountryByWarehouse(entry.warehouse),
+        client_id: toClientSlug(selectedProduct?.client_name ?? 'unknown_client'),
+        product_id: selectedProduct?.sku ?? String(parsedSkuId),
+        product_category: selectedProduct?.category ?? 'fashion',
+        quantity: entry.quantity,
+        order_id: `INB-${entry.id}`,
+        reference: entry.reference,
+        resulting_stock: Math.max(0, currentWarehouseStock + entry.quantity),
+      });
+
+      submittedSuccessRef.current = true;
+      touchedFieldsRef.current.clear();
+      hadValidationErrorRef.current = false;
+
       setCreatedEntry({
         entry,
         productName: selectedProduct?.name ?? `SKU #${parsedSkuId}`,
@@ -145,6 +228,20 @@ function InboundOrderFormContent(): ReactElement {
       setReference('');
       setReloadKey((prev) => prev + 1);
     } catch (err: unknown) {
+      hadValidationErrorRef.current = true;
+      const httpStatus =
+        err instanceof InventoryApiError &&
+        (err.status === 400 || err.status === 409 || err.status === 422)
+          ? err.status
+          : 422;
+      track('inventory_order_validation_failed', {
+        warehouse: toCanonicalWarehouse(warehouse),
+        product_id: skuCodeForTelemetry,
+        order_movement_type: 'inbound',
+        failed_field: 'payload',
+        error_code: 'inbound_api_validation_error',
+        http_status: httpStatus,
+      });
       setSubmitError(
         err instanceof Error
           ? err.message
@@ -280,7 +377,10 @@ function InboundOrderFormContent(): ReactElement {
               <select
                 id="inbound-warehouse"
                 value={warehouse}
-                onChange={(e) => setWarehouse(e.target.value as WarehouseCode)}
+                onChange={(e) => {
+                  markFieldTouched('warehouse');
+                  setWarehouse(e.target.value as WarehouseCode);
+                }}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
               >
                 <option value="LA">{WAREHOUSE_LABELS.LA}</option>
@@ -302,7 +402,10 @@ function InboundOrderFormContent(): ReactElement {
                 step={1}
                 required
                 value={quantity}
-                onChange={(e) => setQuantity(e.target.value)}
+                onChange={(e) => {
+                  markFieldTouched('quantity');
+                  setQuantity(e.target.value);
+                }}
                 placeholder="Ej. 50"
                 className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
               />
@@ -321,7 +424,10 @@ function InboundOrderFormContent(): ReactElement {
               type="text"
               required
               value={reference}
-              onChange={(e) => setReference(e.target.value)}
+              onChange={(e) => {
+                markFieldTouched('reference');
+                setReference(e.target.value);
+              }}
               placeholder="Ej. PO-2024-0098 o GR-LA-0234"
               className="w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900"
             />

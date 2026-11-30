@@ -399,6 +399,7 @@ class TelemetryServiceImpl {
       this.flushTimer = null;
       void this.flushAsync();
     }, FLUSH_INTERVAL_MS);
+    (this.flushTimer as unknown as { unref?: () => void })?.unref?.();
   }
 
   public enqueue(eventType: string, properties: Record<string, unknown>): void {
@@ -414,7 +415,7 @@ class TelemetryServiceImpl {
       eventId: generateUuid(),
       timestamp: new Date().toISOString(),
       sessionId: this.resolveSessionId(token),
-      userId: extractUserIdFromJwt(token),
+      userId: normalizedType === 'auth_login_failed' ? null : extractUserIdFromJwt(token),
       event_type: normalizedType,
       schemaVersion: TELEMETRY_SCHEMA_VERSION,
       requestId: generateUuid(),

@@ -6,6 +6,7 @@ import type { FormEvent, ReactElement } from 'react';
 
 import { AuthGuard } from '@/src/components/AuthGuard';
 import { Sidebar } from '@/src/components/Sidebar';
+import { track } from '@/src/services/telemetry';
 import { fetchWithAuth } from '@/src/utils/api';
 
 type Supplier = {
@@ -139,6 +140,31 @@ function SupplierDirectory(): ReactElement {
       status: 'active',
     });
     if (saved) form.reset();
+  }
+
+  function emitSupplierTelemetry(
+    supplier: Supplier,
+    nextRate: number,
+    nextStatus: 'active' | 'suspended',
+  ): void {
+    const cleanCountry = (supplier.country || 'ES').trim().toUpperCase().slice(0, 3);
+    const countryCode = cleanCountry.length >= 2 ? cleanCountry : 'ES';
+    const rawCurr = (supplier.currency || '').trim().toUpperCase();
+    const currencyCode = rawCurr === 'EUR' || rawCurr === 'USD' ? rawCurr : 'OTHER';
+    const prevRate = supplier.rate_per_shipment > 0 ? supplier.rate_per_shipment : nextRate;
+    const deltaPct =
+      prevRate > 0 ? Math.round(((nextRate - prevRate) / prevRate) * 10_000) / 100 : 0;
+
+    // Omite contact_email y notes según allowlist estricto de event-schemas.json
+    track('supplier_rate_updated', {
+      supplier_id: supplier.id,
+      country: countryCode,
+      currency: currencyCode,
+      previous_rate: prevRate,
+      new_rate: nextRate,
+      rate_delta_pct: deltaPct,
+      supplier_status: nextStatus,
+    });
   }
 
   function filterSuppliers(event: FormEvent<HTMLFormElement>): void {
@@ -301,7 +327,12 @@ function SupplierDirectory(): ReactElement {
                       <form className="flex items-center gap-2" onSubmit={(event) => {
                         event.preventDefault();
                         const data = new FormData(event.currentTarget);
-                        void mutate(`/${supplier.id}/rate`, 'PATCH', { rate_per_shipment: Number(data.get('rate_per_shipment')) });
+                        const nextRate = Number(data.get('rate_per_shipment'));
+                        void mutate(`/${supplier.id}/rate`, 'PATCH', { rate_per_shipment: nextRate }).then((ok) => {
+                          if (ok && Number.isFinite(nextRate) && nextRate > 0) {
+                            emitSupplierTelemetry(supplier, nextRate, supplier.status);
+                          }
+                        });
                       }}>
                         <input key={supplier.rate_per_shipment} aria-label={`Tarifa de ${supplier.name}`} name="rate_per_shipment" type="number" min="0.00000001" step="any" required defaultValue={supplier.rate_per_shipment} className={`${inputClass} w-24`} />
                         <span>{supplier.currency}</span>
@@ -313,7 +344,14 @@ function SupplierDirectory(): ReactElement {
                     <td className="max-w-48 break-words p-3">{supplier.notes ?? '-'}</td>
                     <td className="p-3">{supplier.status === 'active' ? 'Activo' : 'Suspendido'}</td>
                     <td className="p-3"><div className="flex gap-2">
-                      <button disabled={saving} className={buttonClass} title={supplier.status === 'active' ? 'Suspender proveedor' : 'Activar proveedor'} onClick={() => void mutate(`/${supplier.id}/status`, 'PATCH', { status: supplier.status === 'active' ? 'suspended' : 'active' })}>{supplier.status === 'active' ? 'Suspender' : 'Activar'}</button>
+                      <button disabled={saving} className={buttonClass} title={supplier.status === 'active' ? 'Suspender proveedor' : 'Activar proveedor'} onClick={() => {
+                        const nextStatus: 'active' | 'suspended' = supplier.status === 'active' ? 'suspended' : 'active';
+                        void mutate(`/${supplier.id}/status`, 'PATCH', { status: nextStatus }).then((ok) => {
+                          if (ok) {
+                            emitSupplierTelemetry(supplier, supplier.rate_per_shipment, nextStatus);
+                          }
+                        });
+                      }}>{supplier.status === 'active' ? 'Suspender' : 'Activar'}</button>
                       <button disabled={saving} className={`${buttonClass} text-red-700`} onClick={() => {
                         if (window.confirm(`¿Eliminar a ${supplier.name}?`)) void mutate(`/${supplier.id}`, 'DELETE');
                       }}>Eliminar</button>
