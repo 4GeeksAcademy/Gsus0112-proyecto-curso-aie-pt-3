@@ -659,7 +659,7 @@
     },
 
     "auth_login_failed": {
-      "description": "[OPORTUNIDAD IDENTIFICADA · STREAM <5s · PII: anonimizada con HMAC-SHA256 sobre email y máscara /24 sobre IP] Intento fallido de inicio de sesión.",
+      "description": "[OPORTUNIDAD IDENTIFICADA · STREAM <5s · PII: cero email/password en cliente; hash/máscara opcionales solo en servidor] Intento fallido de inicio de sesión.",
       "allOf": [
         { "$ref": "#/definitions/EventEnvelopeBase" },
         {
@@ -670,16 +670,18 @@
             "properties": {
               "type": "object",
               "additionalProperties": false,
-              "required": [
-                "failure_reason",
-                "email_domain",
-                "email_hash_sha256",
-                "ip_subnet_masked"
-              ],
+              "required": ["failure_reason"],
               "properties": {
                 "failure_reason": {
                   "type": "string",
-                  "enum": ["unknown_account", "invalid_password", "inactive_account"]
+                  "enum": [
+                    "invalid_credentials",
+                    "network_error",
+                    "session_expired",
+                    "unknown_account",
+                    "invalid_password",
+                    "inactive_account"
+                  ]
                 },
                 "email_domain": { "type": "string", "minLength": 1, "maxLength": 120 },
                 "email_hash_sha256": {
