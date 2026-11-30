@@ -5,7 +5,7 @@ y `/api/incidents`. Ningún endpoint devuelve instancias `SQLModel` ni diccionar
 """
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -253,3 +253,37 @@ class IncidentAnalysisResponse(BaseModel):
     invalid_records: int
     invalid_reasons: dict[str, int]
     average_satisfaction: float | None
+
+
+# =====================================================================
+# Schemas Pydantic — Ingesta de Telemetría (`/telemetry/events`)
+# =====================================================================
+
+
+class TelemetryEvent(BaseModel):
+    """Sobre estándar (Event Envelope) del Plan de Telemetría de TrackFlow (v1.0.0)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    eventId: str = Field(min_length=1, max_length=128)
+    timestamp: str = Field(min_length=10, max_length=64)
+    sessionId: str = Field(min_length=1, max_length=128)
+    userId: str | None = Field(default=None, max_length=128)
+    event_type: str = Field(min_length=3, max_length=120, pattern=r"^[a-z]+(_[a-z]+)+$")
+    schemaVersion: str = Field(pattern=r"^\d+\.\d+\.\d+$")
+    requestId: str = Field(min_length=1, max_length=128)
+    properties: dict[str, Any]
+
+
+class TelemetryBatchRequest(BaseModel):
+    """Lote de eventos enviado por `TelemetryService` desde `uis/backoffice`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[TelemetryEvent]
+
+
+class TelemetryBatchResponse(BaseModel):
+    """Confirmación de recepción del endpoint stub `POST /telemetry/events`."""
+
+    received: int = Field(ge=0)

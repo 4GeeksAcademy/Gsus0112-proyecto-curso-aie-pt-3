@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 
+import { track } from '../services/telemetry';
 import { API_BASE_URL, clearToken, fetchWithAuth, getToken, setToken as storeToken } from '../utils/api';
 
 export type UserRole = 'admin' | 'manager' | 'user';
@@ -108,10 +109,12 @@ export function AuthProvider({ children }: AuthProviderProps): ReactNode {
         body: new URLSearchParams({ username: email, password }),
       });
     } catch {
+      track('auth_login_failed', { failure_reason: 'network_error' });
       throw new Error('No se pudo conectar con la API. Comprueba que el servidor está en marcha.');
     }
 
     if (!response.ok) {
+      track('auth_login_failed', { failure_reason: 'invalid_credentials' });
       throw new Error(
         response.status === 401
           ? 'Email o contraseña incorrectos.'
@@ -133,7 +136,12 @@ export function AuthProvider({ children }: AuthProviderProps): ReactNode {
 
     storeToken(accessToken);
     setToken(accessToken);
-    setUser(await fetchCurrentUser());
+    const currentUser = await fetchCurrentUser();
+    setUser(currentUser);
+    track('auth_login_succeeded', {
+      actor_role: currentUser?.role ?? 'user',
+      auth_method: 'password_form',
+    });
   }, []);
 
   const logout = useCallback((): void => {

@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import type { ReactNode } from 'react';
 
+import { TelemetryObserver } from '@/src/components/TelemetryObserver';
 import { AuthProvider } from '@/src/contexts/AuthContext';
 
 import './globals.css';
@@ -30,7 +31,10 @@ export default function RootLayout({ children }: RootLayoutProps): ReactNode {
   return (
     <html lang="es">
       <body className="bg-slate-50 font-sans text-slate-900 antialiased">
-        <AuthProvider>{children}</AuthProvider>
+        <AuthProvider>
+          <TelemetryObserver />
+          {children}
+        </AuthProvider>
       </body>
     </html>
   );

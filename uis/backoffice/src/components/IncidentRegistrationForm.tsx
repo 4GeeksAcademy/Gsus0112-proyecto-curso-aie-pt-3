@@ -4,6 +4,7 @@ import { useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 
 import { ApiValidationError, createIncidentRequest } from '../services/incidentsApi';
+import { track } from '../services/telemetry';
 import {
   BRANCH_OPTIONS,
   CATEGORY_OPTIONS,
@@ -17,6 +18,7 @@ import type {
   IncidentOrigin,
   IncidentStatus,
 } from '../types/incidents';
+import { toCountryByBranch } from '../utils/telemetryFormatters';
 
 type IncidentFormProps = {
   onIncidentCreated?: (incident: Incident) => void;
@@ -98,13 +100,25 @@ export function IncidentRegistrationForm({
 
     setIsSubmitting(true);
     try {
+      const cleanDescription = description.trim();
       const created = await createIncidentRequest({
         title: title.trim(),
-        description: description.trim(),
+        description: cleanDescription,
         category,
         origin,
         branch,
         status,
+      });
+
+      // Omite deliberadamente title y description en texto libre (allowlist estricto anti-PII)
+      track('incident_created', {
+        incident_id: created.id,
+        category: created.category,
+        origin: created.origin,
+        branch: created.branch,
+        country: toCountryByBranch(created.branch),
+        initial_status: created.status,
+        description_length: Math.max(5, cleanDescription.length),
       });
 
       setTitle('');
