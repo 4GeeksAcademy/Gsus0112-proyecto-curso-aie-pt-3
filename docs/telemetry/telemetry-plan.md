@@ -367,3 +367,25 @@ Para validar de punta a punta este plan en los siguientes proyectos del módulo 
 - **Catálogo (`Product`):** 10 SKUs distribuidos entre al menos 3 marcas cliente (`purestep_footwear`, `soundwave_electronics`, `glowlab_cosmetics`), cubriendo las 3 categorías (`fashion`, `electronics`, `cosmetics`) en ambos almacenes (`los_angeles` y `zaragoza`).
 - **Movimientos:** Entre 16 y 20 eventos `inbound_order_created` y entre 16 y 20 eventos `outbound_order_created` repartidos entre EE. UU. y España.
 - **Alertas y Auditoría:** Al menos **2 activaciones** de `stock_threshold_triggered` (ej. caída por debajo de `50` y caída crítica por debajo de `10`), **2 rechazos** de `direct_stock_edit_rejected` y **al menos 1 caso** documentado de `inventory_discrepancy_detected`, acompañados de eventos representativos de autenticación, navegación, latencia y errores para poblar todas las vistas analíticas.
+
+---
+
+## 6. Mapeo de Almacenamiento en Supabase (`telemetry_events`)
+
+En la Fase 3 (Almacenamiento), cada `TelemetryEvent` validado individualmente mediante `TelemetryEvent.model_validate(...)` en `POST /telemetry/events` se inserta de forma inmutable (*append-only*, mediante un único *bulk insert* por lote y sin operaciones `UPDATE` ni `DELETE`) en la tabla `public.telemetry_events` de Supabase PostgreSQL:
+
+| Columna DB (`telemetry_events`) | Tipo PostgreSQL | Regla de Mapeo desde `TelemetryEvent` |
+|---|---|---|
+| `id` | `uuid` PK (`DEFAULT gen_random_uuid()`) | Identificador único de fila en almacenamiento. |
+| `timestamp` | `timestamptz NOT NULL` | `event.timestamp` parseado como instante ISO 8601 en UTC. |
+| `service` | `text NOT NULL` | `'api'` para `backend_storage_failed`; `'backoffice'` para los eventos capturados desde `uis/backoffice`. |
+| `event_type` | `text NOT NULL` | `event.event_type` (taxonomía `entidad_acción`). |
+| `level` | `text DEFAULT 'info'` | `'error'` (`frontend_error_uncaught`, `backend_storage_failed`, `stock_threshold_triggered` crítico/quiebre), `'warn'` (fallos de login/sesión, rechazos de edición directa o stock insuficiente, discrepancias, validaciones) o `'info'` (operaciones y navegación). |
+| `value` | `numeric NULL` | Métrica cuantitativa principal del evento cuando aplica (`quantity`, `duration_ms`, `lcp_ms`, `time_in_previous_status_sec`, `new_rate` o `time_spent_ms`); `NULL` en caso contrario. |
+| `message` | `text NULL` | Resumen legible sin PII generado a partir de `event_type` y sus dimensiones clave (`warehouse`, `product_id`, `route_template`, etc.). |
+| `tags` | `jsonb DEFAULT '{}'` | Objeto `event.properties` filtrado estrictamente contra el allowlist de `event-schemas.json` (preservando dimensiones como `warehouse`, `country`, `client_id`, `product_id`, `product_category`), enriquecido de forma consistente con los metadatos de correlación del envelope (`eventId`, `sessionId`, `userId` pseudonimizado cuando existe, `schemaVersion` y `requestId`). |
+
+**Índices analíticos en `public.telemetry_events`:**
+1. `idx_telemetry_events_timestamp` B-Tree sobre `(timestamp)` para ventanas temporales y series de tiempo.
+2. `idx_telemetry_events_event_type` B-Tree sobre `(event_type)` para filtrado por catálogo de eventos.
+3. `idx_telemetry_events_tags` índice `GIN` sobre `(tags)` para agregaciones rápidas dentro del JSONB por `warehouse`, `client_id`, `product_id` y `country`.

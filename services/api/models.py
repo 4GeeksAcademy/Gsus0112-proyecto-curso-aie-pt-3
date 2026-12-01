@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import Field as PydanticField
 from sqlmodel import Field, Relationship, SQLModel
 
+from .telemetry_models import TelemetryEventRecord  # noqa: F401
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)

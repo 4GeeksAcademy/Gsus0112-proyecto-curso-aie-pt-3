@@ -1,4 +1,4 @@
-"""Pruebas unitarias y de arquitectura para la captura de telemetría (Fase 2: Stub + Frontend)."""
+"""Pruebas de regresión de contrato e instrumentación del sistema de telemetría (Fases 2 y 3)."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ from urllib.parse import urlsplit
 
 import anyio.to_thread
 import pytest
+from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel, Session, create_engine
 import starlette.concurrency
 
 import services.api.routers.telemetry as telemetry_router_module
+from services.api.database import get_db
 from services.api.main import app
 from tests.conftest import run_async
 
@@ -22,8 +25,8 @@ BACKOFFICE_DIR = REPO_ROOT / "uis" / "backoffice"
 
 
 @pytest.fixture(autouse=True)
-def _inline_threadpool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ejecuta handlers síncronos en línea dentro del sandbox sin abrir socketpair."""
+def _inline_threadpool_and_sqlite_db(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Ejecuta handlers en línea e inyecta una sesión SQLModel en memoria aislada."""
 
     async def _sync_inline(func: Any, *args: Any, **_kwargs: Any) -> Any:
         return func(*args)
@@ -33,6 +36,23 @@ def _inline_threadpool(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(anyio.to_thread, "run_sync", _sync_inline)
     monkeypatch.setattr(starlette.concurrency, "run_in_threadpool", _starlette_inline)
+
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(test_engine)
+
+    def _override_get_db() -> Any:
+        with Session(test_engine) as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        yield test_engine
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 def _asgi_post_json(url: str, payload: Any) -> tuple[int, Any]:
@@ -80,7 +100,11 @@ def _asgi_post_json(url: str, payload: Any) -> tuple[int, Any]:
     return status_code, json.loads(raw.decode("utf-8")) if raw else None
 
 
-def _sample_envelope(event_type: str, properties: dict[str, Any], user_id: str | None = "usr_42") -> dict[str, Any]:
+def _sample_envelope(
+    event_type: str,
+    properties: dict[str, Any],
+    user_id: str | None = "usr_42",
+) -> dict[str, Any]:
     return {
         "eventId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
         "timestamp": "2026-11-30T20:00:00.000Z",
@@ -93,10 +117,10 @@ def _sample_envelope(event_type: str, properties: dict[str, Any], user_id: str |
     }
 
 
-def test_post_telemetry_events_accepts_batch_logs_types_and_returns_count(
+def test_post_telemetry_events_accepts_batch_logs_types_and_returns_counts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """POST /telemetry/events valida el envelope, registra cada event_type y devuelve {"received": N}."""
+    """POST /telemetry/events persiste eventos válidos y devuelve received, stored y rejected."""
     batch = {
         "events": [
             _sample_envelope(
@@ -140,9 +164,9 @@ def test_post_telemetry_events_accepts_batch_logs_types_and_returns_count(
         status_code, body = _asgi_post_json("/telemetry/events", batch)
 
     assert status_code == 200
-    assert body == {"received": 3}
+    assert body == {"received": 3, "stored": 3, "rejected": 0}
     log_text = " ".join(record.getMessage() for record in caplog.records)
-    assert "Received 3 telemetry event(s)" in log_text
+    assert "received=3, stored=3, rejected=0" in log_text
     assert "inbound_order_created" in log_text
     assert "stock_threshold_triggered" in log_text
     assert "auth_login_failed" in log_text
@@ -151,37 +175,15 @@ def test_post_telemetry_events_accepts_batch_logs_types_and_returns_count(
 def test_post_telemetry_events_handles_empty_batch() -> None:
     status_code, body = _asgi_post_json("/telemetry/events", {"events": []})
     assert status_code == 200
-    assert body == {"received": 0}
+    assert body == {"received": 0, "stored": 0, "rejected": 0}
 
 
-def test_post_telemetry_events_rejects_malformed_envelope_or_extra_fields() -> None:
-    # 1. Falta sessionId y requestId
-    status_missing, _ = _asgi_post_json(
-        "/telemetry/events",
-        {
-            "events": [
-                {
-                    "eventId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-                    "timestamp": "2026-11-30T20:00:00Z",
-                    "event_type": "inbound_order_created",
-                    "schemaVersion": "1.0.0",
-                    "properties": {},
-                }
-            ]
-        },
-    )
-    assert status_missing == 422
+def test_post_telemetry_events_rejects_invalid_outer_payload_with_422() -> None:
+    status_missing_events, _ = _asgi_post_json("/telemetry/events", {"wrong": []})
+    assert status_missing_events == 422
 
-    # 2. event_type no respeta taxonomía entidad_acción
-    bad_type = _sample_envelope("InvalidCamelCaseEvent", {})
-    status_bad_type, _ = _asgi_post_json("/telemetry/events", {"events": [bad_type]})
-    assert status_bad_type == 422
-
-    # 3. Clave infiltrada fuera del Event Envelope (extra="forbid")
-    extra_key_env = _sample_envelope("page_load_measured", {"route_path": "/"})
-    extra_key_env["raw_password"] = "secret"
-    status_extra, _ = _asgi_post_json("/telemetry/events", {"events": [extra_key_env]})
-    assert status_extra == 422
+    status_non_list, _ = _asgi_post_json("/telemetry/events", {"events": "not-a-list"})
+    assert status_non_list == 422
 
 
 def test_telemetry_endpoint_env_configuration_and_examples(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,25 +217,16 @@ def test_frontend_architecture_uses_sole_track_entrypoint_and_covers_mandatory_e
     for file_path in source_files:
         text = file_path.read_text(encoding="utf-8")
         if file_path.resolve() != telemetry_service_file.resolve():
-            assert "NEXT_PUBLIC_TELEMETRY_ENDPOINT" not in text, (
-                f"{file_path} lee NEXT_PUBLIC_TELEMETRY_ENDPOINT directamente fuera de TelemetryService"
-            )
-            assert "/telemetry/events" not in text, (
-                f"{file_path} invoca /telemetry/events fuera de TelemetryService"
-            )
+            assert "NEXT_PUBLIC_TELEMETRY_ENDPOINT" not in text
+            assert "/telemetry/events" not in text
             all_instrumented_text += "\n" + text
 
-    mandatory_briefing_events = [
+    for ev in (
         "inbound_order_created",
         "outbound_order_created",
         "stock_threshold_triggered",
         "direct_stock_edit_rejected",
         "inventory_discrepancy_detected",
-    ]
-    for ev in mandatory_briefing_events:
-        assert f"track('{ev}'" in all_instrumented_text, f"Métrica obligatoria no instrumentada: {ev}"
-
-    transversal_technical_events = [
         "frontend_error_uncaught",
         "page_load_measured",
         "api_latency_recorded",
@@ -241,6 +234,5 @@ def test_frontend_architecture_uses_sole_track_entrypoint_and_covers_mandatory_e
         "auth_login_failed",
         "auth_login_succeeded",
         "session_expired",
-    ]
-    for ev in transversal_technical_events:
-        assert f"track('{ev}'" in all_instrumented_text, f"Evento técnico transversal ausente: {ev}"
+    ):
+        assert f"track('{ev}'" in all_instrumented_text

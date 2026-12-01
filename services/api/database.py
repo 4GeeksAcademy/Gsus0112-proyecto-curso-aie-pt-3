@@ -17,7 +17,7 @@ from typing import Any, Iterator, Optional
 
 from dotenv import load_dotenv
 from fastapi import HTTPException, status
-from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel import Session, SQLModel, create_engine, text
 
 try:
     from tinydb import TinyDB
@@ -97,13 +97,43 @@ def get_engine() -> Any:
 
 
 def create_inventory_tables(target_engine: Any = None) -> None:
-    """Inicializa el esquema relacional de inventario (SKU, StockEntry, StockExit) en Supabase."""
+    """Inicializa el esquema relacional de inventario y telemetría en Supabase."""
     from services.api import models as _inventory_models  # noqa: F401
 
     active_engine = target_engine if target_engine is not None else get_engine()
     if active_engine is None:
         return
     SQLModel.metadata.create_all(active_engine)
+    create_telemetry_tables(active_engine)
+
+
+def create_telemetry_tables(target_engine: Any = None) -> None:
+    """Asegura la tabla `telemetry_events` con sus defaults PostgreSQL (`gen_random_uuid()`, `'info'`, `'{}'::jsonb`) y sus 3 índices."""
+    from services.api import models as _telemetry_models  # noqa: F401
+
+    active_engine = target_engine if target_engine is not None else get_engine()
+    if active_engine is None:
+        return
+
+    if active_engine.dialect.name == "postgresql":
+        migration_file = (
+            Path(__file__).resolve().parent.parent
+            / "migrations"
+            / "001_create_telemetry_events.sql"
+        )
+        ddl_sql = migration_file.read_text(encoding="utf-8")
+        with active_engine.begin() as conn:
+            conn.execute(text(ddl_sql))
+            conn.execute(
+                text(
+                    "ALTER TABLE public.telemetry_events "
+                    "ALTER COLUMN id SET DEFAULT gen_random_uuid(), "
+                    "ALTER COLUMN level SET DEFAULT 'info', "
+                    "ALTER COLUMN tags SET DEFAULT '{}'::jsonb;"
+                )
+            )
+    else:
+        SQLModel.metadata.create_all(active_engine)
 
 
 def get_db() -> Iterator[Session]:

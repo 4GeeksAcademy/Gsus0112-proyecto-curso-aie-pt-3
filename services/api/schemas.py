@@ -276,14 +276,16 @@ class TelemetryEvent(BaseModel):
 
 
 class TelemetryBatchRequest(BaseModel):
-    """Lote de eventos enviado por `TelemetryService` desde `uis/backoffice`."""
+    """Sobre laxo de ingesta por lote: cada elemento crudo se valida individualmente con `TelemetryEvent.model_validate`."""
 
     model_config = ConfigDict(extra="forbid")
 
-    events: list[TelemetryEvent]
+    events: list[Any]
 
 
 class TelemetryBatchResponse(BaseModel):
-    """Confirmación de recepción del endpoint stub `POST /telemetry/events`."""
+    """Resultado de aceptación parcial y bulk insert en `POST /telemetry/events`."""
 
     received: int = Field(ge=0)
+    stored: int = Field(ge=0)
+    rejected: int = Field(ge=0)
