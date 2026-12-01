@@ -289,3 +289,59 @@ class TelemetryBatchResponse(BaseModel):
     received: int = Field(ge=0)
     stored: int = Field(ge=0)
     rejected: int = Field(ge=0)
+
+
+# =====================================================================
+# Schemas Pydantic — Reporte Técnico Operacional (`GET /telemetry/report`)
+# =====================================================================
+
+
+class TelemetryReportPeriod(BaseModel):
+    """Ventana temporal UTC `[from, to)` aplicada al reporte técnico operacional."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    from_date: str = Field(alias="from", serialization_alias="from")
+    to: str
+
+
+class EventsPerDayItem(BaseModel):
+    date: str
+    event_type: str
+    count: int = Field(ge=0)
+
+
+class ErrorRateByTypeItem(BaseModel):
+    event_type: str
+    total_events: int = Field(ge=0)
+    error_events: int = Field(ge=0)
+    error_rate: float = Field(ge=0.0, le=1.0)
+
+
+class ApiLatencyByDayItem(BaseModel):
+    date: str
+    route: str
+    samples: int = Field(ge=0)
+    avg_duration_ms: float = Field(ge=0.0)
+    max_duration_ms: float = Field(ge=0.0)
+
+
+class AuthFailureRateItem(BaseModel):
+    date: str
+    total_attempts: int = Field(ge=0)
+    failed_attempts: int = Field(ge=0)
+    failure_rate: float = Field(ge=0.0, le=1.0)
+
+
+class TelemetryReportMetrics(BaseModel):
+    events_per_day: list[EventsPerDayItem]
+    error_rate_by_type: list[ErrorRateByTypeItem]
+    api_latency_by_day: list[ApiLatencyByDayItem]
+    auth_failure_rate: list[AuthFailureRateItem]
+
+
+class TelemetryReportResponse(BaseModel):
+    """Contrato de salida de `GET /telemetry/report` con período UTC y métricas operacionales."""
+
+    period: TelemetryReportPeriod
+    metrics: TelemetryReportMetrics

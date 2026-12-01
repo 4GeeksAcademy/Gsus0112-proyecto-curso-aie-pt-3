@@ -1,14 +1,17 @@
-"""Router receptor y almacenamiento real de eventos de telemetría (`/telemetry`) — Fase 3.
+"""Router receptor de eventos y reporte técnico operacional (`/telemetry`) — Fases 3 y 4.
 
-Implementa validación parcial ítem por ítem reutilizando `TelemetryEvent.model_validate(...)`
-sin modificar el contrato de la Fase 2, aplica los allowlists de `docs/telemetry/event-schemas.json`
-al construir `tags` (JSONB), e inserta todos los eventos válidos del lote en `telemetry_events`
-mediante una única operación de bulk insert por petición (append-only, sin UPDATE ni DELETE).
+Responsabilidades:
+1. `POST /telemetry/events`: validación parcial ítem por ítem mediante `TelemetryEvent.model_validate(...)`
+   (sin modificar `TelemetryEvent`), aplicación de allowlists sobre `tags` (JSONB) e inserción masiva
+   en una única operación de bulk insert en `telemetry_events` (append-only, sin UPDATE ni DELETE).
+2. `GET /telemetry/report`: resolución única de ventana UTC `[start_date, end_date)` (por defecto últimos
+   7 días), delegación al pipeline Pandas en `services/telemetry/analysis.py` y caché en memoria con
+   TTL de 60 segundos para evitar recalcular en cada petición.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 import logging
@@ -18,14 +21,24 @@ import re
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import ValidationError
 from sqlalchemy import insert
 from sqlmodel import Session
 
-from ..database import get_db
-from ..models import TelemetryEventRecord
-from ..schemas import TelemetryBatchRequest, TelemetryBatchResponse, TelemetryEvent
+from services.telemetry.analysis import build_operational_report_metrics
+
+from ..cache import TELEMETRY_REPORT_TTL_SECONDS, app_cache
+from ..database import get_telemetry_db
+from ..schemas import (
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
+    TelemetryEvent,
+    TelemetryReportMetrics,
+    TelemetryReportPeriod,
+    TelemetryReportResponse,
+)
+from ..telemetry_models import TelemetryEventRecord
 
 telemetry_logger = logging.getLogger("api.telemetry")
 
@@ -40,6 +53,7 @@ __all__ = [
     "TelemetryBatchRequest",
     "TelemetryBatchResponse",
     "TelemetryEvent",
+    "TelemetryReportResponse",
     "router",
 ]
 
@@ -127,6 +141,10 @@ def _parse_iso_timestamp(raw_ts: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _format_utc_iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _derive_level(event_type: str, allowlisted_props: dict[str, Any]) -> str:
     if event_type in _ERROR_EVENT_TYPES:
         return "error"
@@ -175,8 +193,6 @@ def _map_event_to_row(event: TelemetryEvent, parsed_ts: datetime) -> dict[str, A
     allowlist = EVENT_ALLOWLISTS.get(event.event_type)
     allowlisted_props: dict[str, Any] = {}
     for key, val in event.properties.items():
-        if val is None and allowlist is not None and key not in allowlist:
-            continue
         if allowlist is not None and key not in allowlist:
             continue
         allowlisted_props[key] = _sanitize_value(val)
@@ -191,7 +207,9 @@ def _map_event_to_row(event: TelemetryEvent, parsed_ts: datetime) -> dict[str, A
     if event.userId is not None:
         tags["userId"] = _sanitize_value(event.userId)
 
-    service_name = "api" if event.event_type == "backend_storage_failed" else "backoffice"
+    service_name = (
+        "api" if event.event_type == "backend_storage_failed" else "backoffice"
+    )
 
     return {
         "id": uuid.uuid4(),
@@ -212,7 +230,7 @@ def _map_event_to_row(event: TelemetryEvent, parsed_ts: datetime) -> dict[str, A
 )
 def ingest_telemetry_events(
     payload: TelemetryBatchRequest,
-    session: Session = Depends(get_db),
+    session: Session = Depends(get_telemetry_db),
 ) -> TelemetryBatchResponse:
     """Valida individualmente cada evento con `TelemetryEvent.model_validate` y persiste los válidos en un único bulk insert."""
     received_count = len(payload.events)
@@ -251,3 +269,76 @@ def ingest_telemetry_events(
         stored=stored_count,
         rejected=rejected_count,
     )
+
+
+@router.get(
+    "/report",
+    response_model=TelemetryReportResponse,
+    response_model_by_alias=True,
+    status_code=status.HTTP_200_OK,
+)
+def get_telemetry_report(
+    response: Response,
+    start_date: str | None = Query(
+        default=None,
+        description="Inicio inclusivo de la ventana temporal en formato ISO 8601 (UTC).",
+    ),
+    end_date: str | None = Query(
+        default=None,
+        description="Fin exclusivo de la ventana temporal en formato ISO 8601 (UTC).",
+    ),
+    session: Session = Depends(get_telemetry_db),
+) -> TelemetryReportResponse:
+    """Sirve el reporte técnico operacional desde `services/telemetry/analysis.py` con caché TTL de 60 s."""
+    now_utc = datetime.now(timezone.utc)
+    try:
+        resolved_end = (
+            _parse_iso_timestamp(end_date) if end_date is not None else now_utc
+        )
+        resolved_start = (
+            _parse_iso_timestamp(start_date)
+            if start_date is not None
+            else (resolved_end - timedelta(days=7))
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Los parámetros start_date y end_date deben tener formato ISO 8601 válido.",
+        ) from exc
+
+    if resolved_start >= resolved_end:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="start_date debe ser estrictamente anterior a end_date.",
+        )
+
+    start_cache_token = (
+        _format_utc_iso(resolved_start) if start_date is not None else "default_start_7d"
+    )
+    end_cache_token = (
+        _format_utc_iso(resolved_end) if end_date is not None else "default_end_now"
+    )
+    cache_key = f"telemetry:report:{start_cache_token}:{end_cache_token}"
+
+    hit, cached_report = app_cache.get(cache_key)
+    if hit and isinstance(cached_report, TelemetryReportResponse):
+        response.headers["X-Cache"] = "HIT"
+        return cached_report
+
+    raw_metrics = build_operational_report_metrics(
+        resolved_start,
+        resolved_end,
+        engine=session.get_bind(),
+    )
+    report = TelemetryReportResponse(
+        period=TelemetryReportPeriod(
+            **{
+                "from": _format_utc_iso(resolved_start),
+                "to": _format_utc_iso(resolved_end),
+            }
+        ),
+        metrics=TelemetryReportMetrics(**raw_metrics),
+    )
+    app_cache.set(cache_key, report, ttl_seconds=TELEMETRY_REPORT_TTL_SECONDS)
+    response.headers["X-Cache"] = "MISS"
+    return report

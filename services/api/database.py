@@ -148,6 +148,36 @@ def get_db() -> Iterator[Session]:
         yield session
 
 
+_fallback_telemetry_engine: Any = None
+
+
+def get_telemetry_engine() -> Any:
+    """Devuelve el motor Supabase (`DATABASE_URL`) o inicializa un motor SQLModel SQLite local si no hay URI remota."""
+    global _fallback_telemetry_engine
+    explicit_sqlite = os.getenv("TELEMETRY_DB_PATH")
+    if not explicit_sqlite:
+        primary_engine = get_engine()
+        if primary_engine is not None:
+            return primary_engine
+    if _fallback_telemetry_engine is None:
+        sqlite_path = explicit_sqlite or str(
+            Path(__file__).resolve().parent / "telemetry.db"
+        )
+        _fallback_telemetry_engine = create_engine(
+            f"sqlite:///{sqlite_path}",
+            connect_args={"check_same_thread": False},
+        )
+        create_telemetry_tables(_fallback_telemetry_engine)
+    return _fallback_telemetry_engine
+
+
+def get_telemetry_db() -> Iterator[Session]:
+    """Dependencia SQLModel para ingesta y reporte de telemetría (Supabase PostgreSQL con fallback SQLite)."""
+    active_engine = get_telemetry_engine()
+    with Session(active_engine) as session:
+        yield session
+
+
 # --- SQLite persistence for the Centralized Incident Manager ---
 DEFAULT_DB_PATH = Path(__file__).resolve().parent / "incidents.db"
 

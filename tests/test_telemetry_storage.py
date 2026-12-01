@@ -28,7 +28,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import SQLModel, Session, create_engine
 import starlette.concurrency
 
-from services.api.database import get_db
+from services.api.database import get_db, get_telemetry_db
 from services.api.main import app
 from services.api.models import TelemetryEventRecord
 from services.api.schemas import TelemetryEvent
@@ -62,10 +62,12 @@ def telemetry_sqlite_engine(monkeypatch: pytest.MonkeyPatch) -> Any:
             yield session
 
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_telemetry_db] = _override_get_db
     try:
         yield engine
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_telemetry_db, None)
 
 
 def _post_telemetry_batch(payload: Any) -> tuple[int, Any]:

@@ -16,7 +16,7 @@ from sqlmodel import SQLModel, Session, create_engine
 import starlette.concurrency
 
 import services.api.routers.telemetry as telemetry_router_module
-from services.api.database import get_db
+from services.api.database import get_db, get_telemetry_db
 from services.api.main import app
 from tests.conftest import run_async
 
@@ -49,10 +49,12 @@ def _inline_threadpool_and_sqlite_db(monkeypatch: pytest.MonkeyPatch) -> Any:
             yield session
 
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_telemetry_db] = _override_get_db
     try:
         yield test_engine
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_telemetry_db, None)
 
 
 def _asgi_post_json(url: str, payload: Any) -> tuple[int, Any]:
