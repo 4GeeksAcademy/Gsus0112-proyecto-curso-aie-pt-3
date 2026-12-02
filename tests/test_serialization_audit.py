@@ -167,7 +167,7 @@ def test_every_endpoint_declares_explicit_schema_in_openapi_and_separates_input_
                     f"{method.upper()} {path} reutiliza un esquema de salida/BD como entrada: {ref_name}"
                 )
 
-    assert total_operations == 32
+    assert total_operations == 33
 
 
 def test_auth_and_registration_never_expose_passwords_tokens_or_unauthenticated_email(
