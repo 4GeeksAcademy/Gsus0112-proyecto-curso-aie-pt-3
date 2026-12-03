@@ -18,6 +18,7 @@ const navigation = [
   { label: 'Devoluciones', icon: '🔄', href: '#devoluciones' },
   { label: 'Clientes', icon: '👥', href: '#clientes' },
   { label: 'Directorio de Proveedores', icon: '🏢', href: '/suppliers' },
+  { label: 'Radar Técnico (Telemetría)', icon: '📡', href: '/telemetry' },
 ];
 
 /** Renderiza la navegación propia del centro de control interno. */

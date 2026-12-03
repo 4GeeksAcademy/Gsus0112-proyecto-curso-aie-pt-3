@@ -2,9 +2,9 @@
 
 Cada función de métrica es pura, independiente y libre de efectos secundarios, y sigue
 estrictamente el orden:
-    cargar (SQL acotado por timestamp y event_type)
-    -> refinar (Pandas: extraer tags y descartar nulos)
-    -> convertir tipos (`pd.to_datetime(..., utc=True)`)
+    cargar (SQL acotado por `event_type` y `[start_date, end_date)` en UTC)
+    -> refinar (Pandas: extraer dimensiones de `tags` y descartar nulos)
+    -> convertir tipos (`pd.to_datetime(..., utc=True)` y `.dt.date`)
     -> agrupar (`.groupby(...)`)
     -> agregar (`.count()`, `.sum()`, `.mean()`)
     -> servir (`.reset_index().to_dict(orient='records')`)
@@ -23,6 +23,30 @@ from sqlalchemy import select
 
 from services.api.database import get_telemetry_engine
 from services.api.telemetry_models import TelemetryEventRecord
+
+# Catálogo completo de eventos operacionales y de dominio registrados en TrackFlow (v1.0.0)
+_CATALOG_EVENT_TYPES: tuple[str, ...] = (
+    "inbound_order_created",
+    "outbound_order_created",
+    "stock_threshold_triggered",
+    "direct_stock_edit_rejected",
+    "inventory_discrepancy_detected",
+    "product_created",
+    "inventory_order_validation_failed",
+    "outbound_stock_insufficient_rejected",
+    "inventory_order_form_abandoned",
+    "incident_created",
+    "incident_status_transitioned",
+    "supplier_rate_updated",
+    "auth_login_succeeded",
+    "auth_login_failed",
+    "session_expired",
+    "api_latency_recorded",
+    "page_load_measured",
+    "frontend_error_uncaught",
+    "backend_storage_failed",
+    "backoffice_section_viewed",
+)
 
 _ERROR_EVENT_NAMES: tuple[str, ...] = (
     "frontend_error_uncaught",
@@ -76,6 +100,15 @@ def _extract_route_dimension(raw_tags: Any) -> str | None:
     return None
 
 
+def _extract_cache_status(raw_tags: Any) -> str | None:
+    status_val = _extract_tag_field(raw_tags, "cache_status")
+    if isinstance(status_val, str) and status_val.strip():
+        normalized = status_val.strip().lower()
+        if normalized in ("hit", "miss", "bypass"):
+            return normalized
+    return None
+
+
 def _extract_duration_ms(raw_tags: Any) -> float | None:
     duration = _extract_tag_field(raw_tags, "duration_ms")
     if isinstance(duration, (int, float)) and not isinstance(duration, bool):
@@ -98,9 +131,9 @@ def get_events_per_day(
         TelemetryEventRecord.timestamp,
         TelemetryEventRecord.event_type,
     ).where(
+        TelemetryEventRecord.event_type.in_(_CATALOG_EVENT_TYPES),
         TelemetryEventRecord.timestamp >= start_date,
         TelemetryEventRecord.timestamp < end_date,
-        TelemetryEventRecord.event_type.is_not(None),
     )
 
     with active_engine.connect() as conn:
@@ -114,7 +147,7 @@ def get_events_per_day(
         return []
 
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    df["date"] = df["timestamp"].dt.strftime("%Y-%m-%d")
+    df["date"] = df["timestamp"].dt.date.astype(str)
 
     grouped = (
         df.groupby(["date", "event_type"])["timestamp"]
@@ -139,9 +172,9 @@ def get_error_rate_by_type(
         TelemetryEventRecord.event_type,
         TelemetryEventRecord.level,
     ).where(
+        TelemetryEventRecord.event_type.in_(_CATALOG_EVENT_TYPES),
         TelemetryEventRecord.timestamp >= start_date,
         TelemetryEventRecord.timestamp < end_date,
-        TelemetryEventRecord.event_type.is_not(None),
     )
 
     with active_engine.connect() as conn:
@@ -210,7 +243,7 @@ def get_api_latency_by_day(
         return []
 
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    df["date"] = df["timestamp"].dt.strftime("%Y-%m-%d")
+    df["date"] = df["timestamp"].dt.date.astype(str)
 
     aggregated = df.groupby(["date", "route"]).agg(
         samples=("duration_ms", "count"),
@@ -253,7 +286,7 @@ def get_auth_failure_rate(
         return []
 
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    df["date"] = df["timestamp"].dt.strftime("%Y-%m-%d")
+    df["date"] = df["timestamp"].dt.date.astype(str)
     df["is_failed"] = df["event_type"].isin(_FAILED_AUTH_EVENTS).astype(int)
 
     aggregated = df.groupby("date").agg(
@@ -266,16 +299,65 @@ def get_auth_failure_rate(
     return result.to_dict(orient="records")
 
 
+def get_cache_efficiency_by_route(
+    start_date: datetime,
+    end_date: datetime,
+    *,
+    engine: Any = None,
+) -> list[dict[str, Any]]:
+    """Tasa de aciertos (`hit_rate`) de la caché en memoria por día y endpoint (`api_latency_recorded`)."""
+    active_engine = _resolve_engine(engine)
+    stmt = select(
+        TelemetryEventRecord.timestamp,
+        TelemetryEventRecord.tags,
+    ).where(
+        TelemetryEventRecord.event_type == "api_latency_recorded",
+        TelemetryEventRecord.timestamp >= start_date,
+        TelemetryEventRecord.timestamp < end_date,
+    )
+
+    with active_engine.connect() as conn:
+        df = pd.read_sql(stmt, conn)
+
+    if df.empty:
+        return []
+
+    df = df.dropna(subset=["timestamp"]).copy()
+    df["route"] = df["tags"].map(_extract_route_dimension)
+    df["cache_status"] = df["tags"].map(_extract_cache_status)
+    df = df.dropna(subset=["route", "cache_status"]).copy()
+    if df.empty:
+        return []
+
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["date"] = df["timestamp"].dt.date.astype(str)
+    df["is_hit"] = (df["cache_status"] == "hit").astype(int)
+
+    aggregated = df.groupby(["date", "route"]).agg(
+        total_requests=("is_hit", "count"),
+        cache_hits=("is_hit", "sum"),
+        hit_rate=("is_hit", "mean"),
+    )
+    aggregated["hit_rate"] = aggregated["hit_rate"].round(4)
+    result = aggregated.sort_values(
+        ["date", "total_requests", "route"], ascending=[True, False, True]
+    ).reset_index()
+    return result.to_dict(orient="records")
+
+
 def build_operational_report_metrics(
     start_date: datetime,
     end_date: datetime,
     *,
     engine: Any = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Ejecuta las cuatro métricas operacionales del pipeline sobre la misma ventana UTC `[start_date, end_date)`."""
+    """Ejecuta las métricas operacionales del pipeline sobre la misma ventana UTC `[start_date, end_date)`."""
     return {
         "events_per_day": get_events_per_day(start_date, end_date, engine=engine),
         "error_rate_by_type": get_error_rate_by_type(start_date, end_date, engine=engine),
         "api_latency_by_day": get_api_latency_by_day(start_date, end_date, engine=engine),
         "auth_failure_rate": get_auth_failure_rate(start_date, end_date, engine=engine),
+        "cache_efficiency_by_route": get_cache_efficiency_by_route(
+            start_date, end_date, engine=engine
+        ),
     }

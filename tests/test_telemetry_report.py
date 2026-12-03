@@ -36,6 +36,7 @@ from services.api.main import app
 from services.telemetry.analysis import (
     get_api_latency_by_day,
     get_auth_failure_rate,
+    get_cache_efficiency_by_route,
     get_error_rate_by_type,
     get_events_per_day,
 )
@@ -311,6 +312,18 @@ def test_pandas_metric_functions_enforce_sql_window_and_compute_exact_aggregatio
         }
     ]
 
+    # 5. Eficiencia de caché por ruta y día (1 hit y 1 miss -> hit_rate = 0.5)
+    cache_eff = get_cache_efficiency_by_route(window_start, window_end, engine=report_test_engine)
+    assert cache_eff == [
+        {
+            "date": "2026-11-28",
+            "route": "/inventory/products",
+            "total_requests": 2,
+            "cache_hits": 1,
+            "hit_rate": 0.5,
+        }
+    ]
+
 
 def test_get_telemetry_report_endpoint_default_7d_and_60s_ttl_cache(
     report_test_engine: Any,
@@ -363,6 +376,7 @@ def test_get_telemetry_report_endpoint_default_7d_and_60s_ttl_cache(
         "error_rate_by_type",
         "api_latency_by_day",
         "auth_failure_rate",
+        "cache_efficiency_by_route",
     }
 
     # 2ª llamada a los 30s (< 60s TTL): HIT en caché, NO recalcula el pipeline
