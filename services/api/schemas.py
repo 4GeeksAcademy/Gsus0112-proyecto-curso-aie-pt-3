@@ -333,11 +333,20 @@ class AuthFailureRateItem(BaseModel):
     failure_rate: float = Field(ge=0.0, le=1.0)
 
 
+class CacheEfficiencyByRouteItem(BaseModel):
+    date: str
+    route: str
+    total_requests: int = Field(ge=0)
+    cache_hits: int = Field(ge=0)
+    hit_rate: float = Field(ge=0.0, le=1.0)
+
+
 class TelemetryReportMetrics(BaseModel):
     events_per_day: list[EventsPerDayItem]
     error_rate_by_type: list[ErrorRateByTypeItem]
     api_latency_by_day: list[ApiLatencyByDayItem]
     auth_failure_rate: list[AuthFailureRateItem]
+    cache_efficiency_by_route: list[CacheEfficiencyByRouteItem]
 
 
 class TelemetryReportResponse(BaseModel):
