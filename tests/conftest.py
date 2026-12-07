@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Coroutine, Iterator, TypeVar
 from unittest.mock import MagicMock
 
 import pytest
+import sniffio
 from tinydb import TinyDB
 from tinydb.storages import MemoryStorage
 
@@ -25,14 +27,8 @@ T = TypeVar("T")
 
 
 def run_async(coro: Coroutine[Any, Any, T]) -> T:
-    """Ejecuta una corrutina de endpoint de forma síncrona sin levantar sockets de red."""
-    try:
-        while True:
-            coro.send(None)
-    except StopIteration as exc:
-        return exc.value  # type: ignore[no-any-return]
-    finally:
-        coro.close()
+    """Ejecuta una corrutina de endpoint de forma síncrona compatible con FastAPI y AnyIO."""
+    return asyncio.run(coro)
 
 
 @pytest.fixture(autouse=True)

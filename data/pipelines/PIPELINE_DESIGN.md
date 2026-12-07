@@ -323,16 +323,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_pipeline_runs_active_window
 
 ### 4.1. Arquitectura de Flows y Tasks (`data/pipelines/` y `data/process/`)
 
-Siguiendo la convención del monorepo, las transformaciones puras en Pandas viven en `data/process/warehouse_client_kpis.py` y la orquestación Prefect vive en `data/pipelines/business_performance.py`:
+Siguiendo la convención del monorepo, las transformaciones puras en Pandas viven en `data/process/warehouse_client_kpis.py` y el punto de entrada ejecutable de orquestación Prefect vive en `data/pipelines/pipeline.py` (con `data/pipelines/business_performance.py` como alias de importación compatible):
 
 | Componente Prefect | Nombre Concreto en Código | Etapa del Pipeline | Responsabilidad y Políticas de Ejecución |
 |---|---|---|---|
-| **`@flow` (Principal)** | `run_weekly_warehouse_client_performance_flow(week_start: date \| None = None, triggered_by: str = "scheduled_cron")` | Orquestación extremo a extremo | Resuelve el lunes ISO objetivo (`week_start`, por defecto la última semana completa cerrada en UTC), coordina secuencialmente las 4 tasks, captura excepciones globales y devuelve el resumen tipado de `reporting.pipeline_runs`. |
-| **`@flow` (Secundario opcional / Backfill)** | `backfill_weekly_warehouse_performance_flow(start_week: date, end_week: date)` | Reprocesamiento histórico multi-semana | Itera semanas ISO en orden cronológico invocando `run_weekly_warehouse_client_performance_flow` como *subflow* controlado (preparando la modularización de la Parte 3). |
-| **`@task` 1** | `acquire_run_lock_and_init_audit_task` | Control de concurrencia y auditoría inicial | Verifica el lock por `(pipeline_name, target_week_start)`, recupera *runs* huérfanos `> 30 min` e inserta la fila inicial `status='RUNNING', current_phase='extracting'` en `reporting.pipeline_runs`. |
-| **`@task` 2** | `extract_mandatory_telemetry_events_task` | **Extracción (`Extract`)** | Consulta en modo solo lectura `public.telemetry_events` filtrando en SQL las 4 métricas obligatorias y `[window_start_utc, window_end_utc)`. Configurada con `retries=3, retry_delay_seconds=[5, 15, 45]` ante microcortes de red hacia Supabase. |
-| **`@task` 3** | `transform_weekly_warehouse_client_kpis_task` | **Transformación (`Transform`)** | Invoca las funciones puras de `data/process/warehouse_client_kpis.py`: deduplica por `eventId`, valida `warehouse` y `client_id`, calcula `inbound_units_count`, `outbound_orders_count`, `stockout_events_count`, `discrepancy_events_count` y `discrepancy_rate`, y guarda el *checkpoint* en `data/process/staging/`. Sin reintentos de red (cómputo determinista en memoria). |
-| **`@task` 4** | `upsert_weekly_performance_and_finalize_run_task` | **Carga (`Load`) + Cierre de Auditoría** | Ejecuta en una única transacción el *bulk upsert* `ON CONFLICT (warehouse, client_id, week_start) DO UPDATE` sobre `reporting.weekly_warehouse_client_performance` y actualiza `reporting.pipeline_runs` a `COMPLETED` con conteos finales (`retries=2, retry_delay_seconds=10`). |
+| **`@flow` (Principal)** | `run_weekly_warehouse_client_performance_flow(week_start: date \| str \| None = None, triggered_by: str = "scheduled_cron")` | Orquestación extremo a extremo | Resuelve el lunes ISO objetivo (`week_start`, por defecto la última semana cerrada con datos en UTC), coordina las tasks críticas y el paso opcional no crítico (`return_state=True`), y devuelve el resumen tipado de `reporting.pipeline_runs`. |
+| **`@flow` (Secundario opcional / Backfill)** | `backfill_weekly_warehouse_performance_flow(start_week: date \| str, end_week: date \| str)` | Reprocesamiento histórico multi-semana | Itera semanas ISO en orden cronológico invocando `run_weekly_warehouse_client_performance_flow` como *subflow* controlado (preparando la modularización de la Parte 3). |
+| **`@task` 1** | `acquire_run_lock_and_init_audit_task` | Control de concurrencia y auditoría inicial | Verifica el lock por `(pipeline_name, target_week_start)`, recupera *runs* huérfanos `> 30 min` e inserta la fila inicial `status='RUNNING', current_phase='extracting'` en `reporting.pipeline_runs` (`retries=2, retry_delay_seconds=5`). |
+| **`@task` 2** | `extract_mandatory_telemetry_events_task` | **Extracción (`Extract`)** | Consulta en modo solo lectura `public.telemetry_events` filtrando en SQL las 4 métricas obligatorias y `[window_start_utc, window_end_utc)`, guardando snapshot intermedio en `data/raw/`. Configurada con `retries=3, retry_delay_seconds=[5, 15, 45]` ante microcortes de red hacia Supabase. |
+| **`@task` 3** | `transform_weekly_warehouse_client_kpis_task` | **Transformación (`Transform`)** | Invoca las funciones puras de `data/process/warehouse_client_kpis.py`: deduplica por `eventId`, valida `warehouse` y `client_id`, calcula `inbound_units_count`, `outbound_orders_count`, `stockout_events_count`, `discrepancy_events_count` y `discrepancy_rate`, guarda *checkpoint* en `data/process/staging/`, y aplica caché SHA-256 (`cache_key_fn=weekly_transform_cache_key_fn, cache_expiration=timedelta(hours=1)`). |
+| **`@task` 4** | `upsert_weekly_performance_and_finalize_run_task` | **Carga (`Load`) + Cierre de Auditoría** | Ejecuta en una única transacción el *bulk upsert* `ON CONFLICT (warehouse, client_id, week_start) DO UPDATE` sobre `reporting.weekly_warehouse_client_performance` (`retries=2, retry_delay_seconds=10`). |
+| **`@task` 5 (Opcional / No Crítica)** | `export_pipeline_eval_snapshot_task` | **Validación Secundaria (`Eval Snapshot`)** | Persiste un reporte de invariantes de calidad en `data/eval/weekly_kpis_eval_<week_start>.json`. Se invoca con `return_state=True` para que cualquier fallo se registre sin interrumpir el ETL principal `Extract -> Transform -> Load`. |
 
 ### 4.2. Estados de Prefect (`States`) y Transiciones Relevantes
 
@@ -367,4 +368,26 @@ La capa HTTP vivirá en el nuevo paquete **`services/reporting/`** (`services/re
 |---|---|---|---|
 | **`GET /reporting/weekly-warehouse-client-performance`** | Alimenta el **Reporte Semanal de Desempeño por Almacén y Cliente** para Thomas y Ana (y el dashboard ejecutivo de la Parte 3). | `get_weekly_warehouse_client_performance(week_start: date \| None = None)` desde `data.pipelines.business_performance` | Query param opcional `week_start` (`YYYY-MM-DD`, lunes ISO; si se omite, resuelve la `week_start` más reciente calculada en `reporting.weekly_warehouse_client_performance`). Devuelve `200 OK` con:<br>`{ "week_start": "2026-11-30", "entries": [{ "warehouse": "los_angeles", "client_id": "boreal_athletics", "inbound_units_count": 4200, "outbound_orders_count": 980, "stockout_events_count": 3, "discrepancy_events_count": 2, "discrepancy_rate": 0.002 }] }` |
 | **`GET /reporting/pipeline-runs/latest`** | Consulta el estado operativo, frescura (`finished_at`), conteos auditados y posibles errores de la última corrida del pipeline. | `get_latest_pipeline_run(pipeline_name: str = "weekly_warehouse_client_performance")` desde `data.pipelines.business_performance` | Sin cuerpo; devuelve `200 OK` con los metadatos de la fila más reciente de `reporting.pipeline_runs` (`run_id`, `target_week_start`, `status`, `current_phase`, `started_at`, `finished_at`, `records_extracted`, `records_deduplicated`, `rows_upserted`, `triggered_by`, `error_detail`), o `404` si el pipeline aún no se ha ejecutado nunca. |
-| **`POST /reporting/pipeline-runs`** | Permite a un operador autorizado o administrador disparar manualmente una corrida inmediata del pipeline (para la última semana cerrada o un `week_start` específico). | `run_weekly_warehouse_client_performance_flow(week_start=payload.week_start, triggered_by=f"manual_api:{user.uuid}")` desde `data.pipelines.business_performance` | Body opcional `{ "week_start": "2026-11-30" }` (protegido por rol `admin`/`manager`). Si no hay corrida activa para esa semana, ejecuta/despacha el `@flow` y devuelve `202 Accepted` / `201 Created` con el `run_id` y resumen de `reporting.pipeline_runs`; si ya hay una corrida `RUNNING` para ese mismo `week_start`, devuelve `409 Conflict` indicando el `run_id` en curso. |
+| **`POST /reporting/pipeline-runs`** | Permite a un operador autorizado o administrador disparar manualmente una corrida inmediata del pipeline (para la última semana cerrada o un `week_start` específico). | `run_weekly_warehouse_client_performance_flow(week_start=payload.week_start, triggered_by=f"manual_api:{user.uuid}")` desde `data.pipelines.pipeline` | Body opcional `{ "week_start": "2026-11-30" }` (protegido por rol `admin`/`manager`). Si no hay corrida activa para esa semana, ejecuta el `@flow` y devuelve `201 Created` con el `run_id` y resumen de `reporting.pipeline_runs`; si ya hay una corrida `RUNNING` para ese mismo `week_start`, devuelve `409 Conflict` indicando el `run_id` en curso. |
+
+---
+
+## 6. Frecuencia del Ciclo de Reporting y Ejecución Basada en Script (CLI)
+
+### 6.1. Frecuencia Prevista del Ciclo de Reporting en TrackFlow
+- **Cadencia oficial:** **Semanal (`0 6 * * 1` — todos los lunes a las `06:00 UTC`)**, alineada con el requerimiento ejecutivo de Thomas (CEO) y Ana (Head of Warehouse Operations) de disponer del **Reporte Semanal de Desempeño por Almacén y Cliente** fresco cada lunes al abrir turno tanto en **Zaragoza (`07:00 CET`)** como en **Los Ángeles (`22:00 PST` del domingo)**.
+- **Recálculo y corridas bajo demanda:** Además del ciclo semanal programado (con ventana de *lookback* de 2 semanas para absorber eventos tardíos de tablets offline), el pipeline admite disparos manuales autenticados (`admin` / `manager`) vía `POST /reporting/pipeline-runs` y ejecuciones directas por línea de comandos, manteniendo resultados idénticos gracias a la caché de transformación de **1 hora** (`timedelta(hours=1)`) y al `UPSERT` idempotente sobre `UNIQUE (warehouse, client_id, week_start)`.
+
+### 6.2. Comandos de Ejecución Directa desde CLI
+Desde la raíz del monorepo (con `DATABASE_URL` configurado en `.env` o variables de entorno):
+
+```bash
+# Ejecución estándar de la última semana ISO disponible
+python data/pipelines/pipeline.py
+
+# Ejecución sobre una semana ISO específica (normalizada automáticamente al lunes UTC)
+python data/pipelines/pipeline.py --week-start 2026-11-30
+
+# Reprocesamiento histórico multi-semana (backfill cronológico)
+python data/pipelines/pipeline.py --backfill-start 2026-11-23 --backfill-end 2026-11-30
+```

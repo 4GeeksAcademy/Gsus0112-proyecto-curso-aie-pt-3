@@ -16,3 +16,9 @@ build/
 .env
 .env.local
 .env*.local
+.prefect/
+data/raw/*.json
+data/raw/*.sqlite*
+data/process/staging/
+data/eval/*.json
+data/eval/*.jsonl

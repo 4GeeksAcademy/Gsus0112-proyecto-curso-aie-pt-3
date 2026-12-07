@@ -42,6 +42,7 @@ from services.api.database import (  # noqa: E402
 from .cache import INCIDENTS_SUMMARY_TTL_SECONDS, app_cache  # noqa: E402
 from .routers.inventory import router as inventory_router  # noqa: E402
 from .routers.telemetry import router as telemetry_router  # noqa: E402
+from services.reporting.router import router as reporting_router  # noqa: E402
 from .routes.auth import router as auth_router  # noqa: E402
 from .routes.profiles import router as profiles_router  # noqa: E402
 from .routes.suppliers import router as suppliers_router  # noqa: E402
@@ -72,6 +73,7 @@ app.include_router(users_router)
 app.include_router(profiles_router)
 app.include_router(inventory_router)
 app.include_router(telemetry_router)
+app.include_router(reporting_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
