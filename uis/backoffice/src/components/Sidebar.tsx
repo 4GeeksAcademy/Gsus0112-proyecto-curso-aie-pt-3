@@ -18,6 +18,7 @@ const navigation = [
   { label: 'Devoluciones', icon: '🔄', href: '#devoluciones' },
   { label: 'Clientes', icon: '👥', href: '#clientes' },
   { label: 'Directorio de Proveedores', icon: '🏢', href: '/suppliers' },
+  { label: 'Reporte de Negocio (KPIs)', icon: '📊', href: '/reporting' },
   { label: 'Radar Técnico (Telemetría)', icon: '📡', href: '/telemetry' },
 ];
 

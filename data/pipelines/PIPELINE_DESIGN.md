@@ -327,13 +327,13 @@ Siguiendo la convención del monorepo, las transformaciones puras en Pandas vive
 
 | Componente Prefect | Nombre Concreto en Código | Etapa del Pipeline | Responsabilidad y Políticas de Ejecución |
 |---|---|---|---|
-| **`@flow` (Principal)** | `run_weekly_warehouse_client_performance_flow(week_start: date \| str \| None = None, triggered_by: str = "scheduled_cron")` | Orquestación extremo a extremo | Resuelve el lunes ISO objetivo (`week_start`, por defecto la última semana cerrada con datos en UTC), coordina las tasks críticas y el paso opcional no crítico (`return_state=True`), y devuelve el resumen tipado de `reporting.pipeline_runs`. |
-| **`@flow` (Secundario opcional / Backfill)** | `backfill_weekly_warehouse_performance_flow(start_week: date \| str, end_week: date \| str)` | Reprocesamiento histórico multi-semana | Itera semanas ISO en orden cronológico invocando `run_weekly_warehouse_client_performance_flow` como *subflow* controlado (preparando la modularización de la Parte 3). |
-| **`@task` 1** | `acquire_run_lock_and_init_audit_task` | Control de concurrencia y auditoría inicial | Verifica el lock por `(pipeline_name, target_week_start)`, recupera *runs* huérfanos `> 30 min` e inserta la fila inicial `status='RUNNING', current_phase='extracting'` en `reporting.pipeline_runs` (`retries=2, retry_delay_seconds=5`). |
-| **`@task` 2** | `extract_mandatory_telemetry_events_task` | **Extracción (`Extract`)** | Consulta en modo solo lectura `public.telemetry_events` filtrando en SQL las 4 métricas obligatorias y `[window_start_utc, window_end_utc)`, guardando snapshot intermedio en `data/raw/`. Configurada con `retries=3, retry_delay_seconds=[5, 15, 45]` ante microcortes de red hacia Supabase. |
-| **`@task` 3** | `transform_weekly_warehouse_client_kpis_task` | **Transformación (`Transform`)** | Invoca las funciones puras de `data/process/warehouse_client_kpis.py`: deduplica por `eventId`, valida `warehouse` y `client_id`, calcula `inbound_units_count`, `outbound_orders_count`, `stockout_events_count`, `discrepancy_events_count` y `discrepancy_rate`, guarda *checkpoint* en `data/process/staging/`, y aplica caché SHA-256 (`cache_key_fn=weekly_transform_cache_key_fn, cache_expiration=timedelta(hours=1)`). |
-| **`@task` 4** | `upsert_weekly_performance_and_finalize_run_task` | **Carga (`Load`) + Cierre de Auditoría** | Ejecuta en una única transacción el *bulk upsert* `ON CONFLICT (warehouse, client_id, week_start) DO UPDATE` sobre `reporting.weekly_warehouse_client_performance` (`retries=2, retry_delay_seconds=10`). |
-| **`@task` 5 (Opcional / No Crítica)** | `export_pipeline_eval_snapshot_task` | **Validación Secundaria (`Eval Snapshot`)** | Persiste un reporte de invariantes de calidad en `data/eval/weekly_kpis_eval_<week_start>.json`. Se invoca con `return_state=True` para que cualquier fallo se registre sin interrumpir el ETL principal `Extract -> Transform -> Load`. |
+| **`@flow` (Principal)** | `run_weekly_warehouse_client_performance_flow(week_start: date \| str \| None = None, triggered_by: str = "scheduled_cron")` | Orquestación extremo a extremo | Resuelve el lunes ISO objetivo (`week_start`, por defecto la última semana cerrada con datos en UTC), coordina secuencialmente los 4 subflows con inputs/outputs explícitos y devuelve el resumen tipado de `reporting.pipeline_runs`. |
+| **`@flow` (Subflow 1 — Extracción)** | `extract_warehouse_client_telemetry_events_subflow(...)` | **Extracción (`Extract`)** + Heartbeat | Invoca `extract_mandatory_telemetry_events_task` (solo lectura sobre `public.telemetry_events`, `retries=3`) y `detect_telemetry_silence_anomaly_task` (`retries=2`) para distinguir ausencia real de actividad frente a caída silenciosa de captura. |
+| **`@flow` (Subflow 2 — Transformación)** | `transform_weekly_warehouse_client_kpis_subflow(...)` | **Transformación (`Transform`)** | Orquesta 4 tasks independientes y cacheadas (`1 h` SHA-256): `deduplicate_and_normalize_warehouse_client_events_task`, `compute_inbound_volume_and_outbound_throughput_task`, `compute_stockout_frequency_and_discrepancy_rate_task` y `consolidate_and_stage_weekly_warehouse_client_kpis_task`. |
+| **`@flow` (Subflow 3 — Carga)** | `load_weekly_warehouse_client_performance_subflow(...)` | **Carga (`Load`)** | Invoca `upsert_weekly_performance_and_finalize_run_task` (`retries=2, retry_delay_seconds=10`) para ejecutar el bulk `UPSERT` idempotente sobre `reporting.weekly_warehouse_client_performance`. |
+| **`@flow` (Subflow 4 — Opcional)** | `publish_weekly_kpis_eval_snapshot_subflow(...)` | **Validación Secundaria (`Eval Snapshot`)** | Invocado con `return_state=True` desde el flow principal; ejecuta `export_pipeline_eval_snapshot_task` en `data/eval/` para que un fallo secundario se registre sin interrumpir el ETL principal. |
+| **`@flow` (Secundario / Backfill)** | `backfill_weekly_warehouse_performance_flow(start_week: date \| str, end_week: date \| str)` | Reprocesamiento histórico multi-semana | Itera semanas ISO en orden cronológico invocando `run_weekly_warehouse_client_performance_flow`. |
+| **`@task` Control** | `acquire_run_lock_and_init_audit_task` | Control de concurrencia y auditoría inicial | Verifica el lock por `(pipeline_name, target_week_start)`, recupera *runs* huérfanos `> 30 min` e inserta la fila inicial `status='RUNNING', current_phase='extracting'` en `reporting.pipeline_runs` (`retries=2, retry_delay_seconds=5`). |
 
 ### 4.2. Estados de Prefect (`States`) y Transiciones Relevantes
 
@@ -391,3 +391,20 @@ python data/pipelines/pipeline.py --week-start 2026-11-30
 # Reprocesamiento histórico multi-semana (backfill cronológico)
 python data/pipelines/pipeline.py --backfill-start 2026-11-23 --backfill-end 2026-11-30
 ```
+
+---
+
+## 7. Tests Unitarios, Dashboard Ejecutivo (`/reporting`) y Mejoras Adicionales (Parte 3)
+
+### 7.1. Tests Unitarios Aislados (`tests/pipelines/test_pipeline.py`)
+- Se verifican de forma aislada (en memoria, sin base de datos ni APIs externas) las tasks de transformación (`deduplicate_and_normalize_warehouse_client_events_task`, `compute_inbound_volume_and_outbound_throughput_task`, `compute_stockout_frequency_and_discrepancy_rate_task` y `consolidate_and_stage_weekly_warehouse_client_kpis_task`), validación defensiva ante nulos/malformados y coincidencia exacta con cálculos manuales del `trackflow-BRIEFING.md`.
+- Ejecución: `python -m pytest tests/pipelines/test_pipeline.py`.
+
+### 7.2. Dashboard de Negocio (`uis/backoffice/app/reporting/page.tsx`)
+- Expuesto en `/reporting` (accesible desde el menú lateral como **Reporte de Negocio (KPIs)**), consumiendo `GET /reporting/weekly-warehouse-client-performance`, `GET /reporting/pipeline-runs/latest` y `POST /reporting/pipeline-runs` (para roles `admin` / `manager`).
+- Presenta los 4 KPIs oficiales exactamente con sus nombres de negocio (**Volumen de entrada**, **Throughput de salida**, **Frecuencia de quiebre de stock** y **Tasa de discrepancia**), período semanal cubierto, comparativas visuales por sede/cliente y tabla ejecutiva sin tecnicismos para Thomas y Ana.
+
+### 7.3. Mejora Adicional Implementada desde las Preguntas de Diseño
+- **Pregunta respondida (Sección 3.3.A.1 — Observabilidad: *"¿Cómo distinguir silencio de telemetría frente a ausencia real de actividad?"*):**
+  - Se implementó `detect_telemetry_silence_anomaly_task` dentro de `extract_warehouse_client_telemetry_events_subflow`. Cuando una semana cierra con `0` eventos obligatorios de almacén, la task consulta en modo solo lectura si existieron señales de vida de usuarios en el backoffice (`auth_login_succeeded`, `backoffice_section_viewed`) dentro de la misma ventana UTC; si hay actividad sin eventos de órdenes, registra `silent_capture_warning: true` en `reporting.pipeline_runs.error_detail` y en el snapshot `data/eval/weekly_kpis_eval_<week_start>.json`.
+  - **Por qué se priorizó:** En producción, para Thomas y Ana un `0` semanal en el dashboard es indistinguible de una caída silenciosa del colector sin esta señal de cruce, evitando decisiones erróneas de capacidad o reposición.
