@@ -32,7 +32,10 @@ from data.pipelines.pipeline import (
     use_reporting_engine,
     weekly_transform_cache_key_fn,
 )
-from data.process.warehouse_client_kpis import transform_events_to_weekly_kpis
+from data.process.warehouse_client_kpis import (
+    deduplicate_and_normalize_warehouse_client_events,
+    transform_events_to_weekly_kpis,
+)
 from services.api.main import app
 from tests.conftest import run_async
 
@@ -417,13 +420,13 @@ def test_end_to_end_prefect_flow_idempotency_cache_optional_failure_and_reportin
     )
 
     # 4. Segunda corrida sobre el MISMO rango de datos:
-    #    - Debe reutilizar la caché de transformación (1 hora) sin invocar de nuevo transform_events_to_weekly_kpis
+    #    - Debe reutilizar la caché de transformación (1 hora) sin invocar de nuevo deduplicate_and_normalize_warehouse_client_events
     #    - La carga UPSERT debe ser idempotente (misma tabla destino, cero duplicados)
-    #    - Además simulamos fallo en la task opcional (return_state=True) para comprobar que el flow continúa
+    #    - Además simulamos fallo en el subflow opcional (return_state=True) para comprobar que el flow continúa
     with patch.object(
         pipeline_module,
-        "transform_events_to_weekly_kpis",
-        wraps=transform_events_to_weekly_kpis,
+        "deduplicate_and_normalize_warehouse_client_events",
+        wraps=deduplicate_and_normalize_warehouse_client_events,
     ) as spy_transform:
         run_2 = run_weekly_warehouse_client_performance_flow(
             week_start="2026-11-30",

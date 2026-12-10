@@ -1,9 +1,17 @@
 """Pipeline resiliente de desempeño de negocio de TrackFlow (`data/pipelines/pipeline.py`).
 
-Orquesta con Prefect 3 el flujo ETL semanal que lee en modo estrictamente solo lectura desde
-`public.telemetry_events`, calcula los 4 KPIs oficiales de negocio definidos en `trackflow-BRIEFING.md`
-y persiste de forma idempotente en `reporting.weekly_warehouse_client_performance` junto con la
+Orquesta con Prefect 3 el flujo ETL semanal modularizado en **subflows independientes (`@flow`)**
+y **tasks desacopladas (`@task`)** que leen en modo estrictamente solo lectura desde
+`public.telemetry_events`, calculan los 4 KPIs oficiales de negocio definidos en `trackflow-BRIEFING.md`
+(**Volumen de entrada**, **Throughput de salida**, **Frecuencia de quiebre de stock** y **Tasa de discrepancia**)
+y persisten de forma idempotente en `reporting.weekly_warehouse_client_performance` junto con la
 trazabilidad auditable en `reporting.pipeline_runs` y logs estructurados en `data/eval/`.
+
+Topología de subflows coordinada por `run_weekly_warehouse_client_performance_flow`:
+1. `extract_warehouse_client_telemetry_events_subflow` — Extracción SQL solo lectura + detección de silencio de captura.
+2. `transform_weekly_warehouse_client_kpis_subflow`    — Normalización + cálculo de KPIs en 4 tasks independientes con caché 1 h.
+3. `load_weekly_warehouse_client_performance_subflow`  — Bulk UPSERT idempotente en `reporting.weekly_warehouse_client_performance`.
+4. `publish_weekly_kpis_eval_snapshot_subflow`         — Subflow opcional/no crítico invocado con `return_state=True`.
 
 Comandos de ejecución directa desde CLI (raíz del monorepo):
     python data/pipelines/pipeline.py
@@ -11,8 +19,8 @@ Comandos de ejecución directa desde CLI (raíz del monorepo):
     python data/pipelines/pipeline.py --backfill-start 2026-11-23 --backfill-end 2026-11-30
 
 Frecuencia prevista en producción:
-    Semanal — todos los lunes a las 06:00 UTC (`0 6 * * 1`) sobre la ventana de recálculo móvil
-    de semanas ISO cerradas, además de disparos manuales bajo demanda vía `POST /reporting/pipeline-runs`.
+    Semanal — todos los lunes a las 06:00 UTC (`0 6 * * 1`) sobre la semana ISO cerrada,
+    además de disparos manuales bajo demanda vía `POST /reporting/pipeline-runs`.
 
 Regla de frontera arquitectónica:
     Este módulo NO importa nada desde `services/`; `services/reporting/` importa flows y funciones
@@ -31,7 +39,7 @@ import logging
 import os
 from pathlib import Path
 import sys
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import uuid
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -72,7 +80,11 @@ from sqlalchemy.engine import Engine  # noqa: E402
 from data.process.warehouse_client_kpis import (  # noqa: E402
     MANDATORY_KPI_EVENT_TYPES,
     VALID_WAREHOUSES,
+    compute_inbound_volume_and_outbound_throughput,
     compute_iso_monday_utc,
+    compute_stockout_frequency_and_discrepancy_rate,
+    consolidate_weekly_warehouse_client_kpis,
+    deduplicate_and_normalize_warehouse_client_events,
     transform_events_to_weekly_kpis,
 )
 
@@ -81,6 +93,10 @@ load_dotenv(_REPO_ROOT / ".env", override=False)
 PIPELINE_NAME = "weekly_warehouse_client_performance"
 SCHEDULE_CRON_UTC = "0 6 * * 1"
 STALE_LOCK_TIMEOUT_MINUTES = 30
+HEARTBEAT_ACTIVITY_EVENT_TYPES: tuple[str, ...] = (
+    "auth_login_succeeded",
+    "backoffice_section_viewed",
+)
 
 RAW_DIR = _REPO_ROOT / "data" / "raw"
 STAGING_DIR = _REPO_ROOT / "data" / "process" / "staging"
@@ -141,15 +157,21 @@ def _resolve_configured_database_url() -> str | None:
     return None
 
 
-def _attach_sqlite_reporting_schema(sqlite_engine: Engine, reporting_db_target: str) -> None:
+def _attach_sqlite_reporting_schema(
+    sqlite_engine: Engine, reporting_db_target: str
+) -> None:
     """Adjunta el esquema `reporting` en motores SQLite locales o de test para mantener el mismo SQL calificado."""
 
     def _on_connect(dbapi_conn: Any, _conn_record: Any) -> None:
         cursor = dbapi_conn.cursor()
         try:
-            existing = {row[1] for row in cursor.execute("PRAGMA database_list").fetchall()}
+            existing = {
+                row[1] for row in cursor.execute("PRAGMA database_list").fetchall()
+            }
             if "reporting" not in existing:
-                cursor.execute(f"ATTACH DATABASE '{reporting_db_target}' AS reporting")
+                cursor.execute(
+                    f"ATTACH DATABASE '{reporting_db_target}' AS reporting"
+                )
         finally:
             cursor.close()
 
@@ -159,7 +181,9 @@ def _attach_sqlite_reporting_schema(sqlite_engine: Engine, reporting_db_target: 
             row[1] for row in conn.exec_driver_sql("PRAGMA database_list").fetchall()
         }
         if "reporting" not in existing:
-            conn.exec_driver_sql(f"ATTACH DATABASE '{reporting_db_target}' AS reporting")
+            conn.exec_driver_sql(
+                f"ATTACH DATABASE '{reporting_db_target}' AS reporting"
+            )
 
 
 def get_reporting_engine(engine: Engine | None = None) -> Engine:
@@ -215,7 +239,6 @@ def ensure_reporting_schema(engine: Engine | None = None) -> None:
             conn.execute(text(ddl_sql))
         return
 
-    # Soporte compatible con SQLite para pruebas locales aisladas sin acceso a red
     _attach_sqlite_reporting_schema(active_engine, ":memory:")
     with active_engine.begin() as conn:
         conn.exec_driver_sql(
@@ -326,10 +349,14 @@ def resolve_target_week_start(
     active_engine = get_reporting_engine(engine)
     ensure_reporting_schema(active_engine)
 
-    w_start = datetime.combine(last_closed_monday, datetime.min.time(), tzinfo=timezone.utc)
+    w_start = datetime.combine(
+        last_closed_monday, datetime.min.time(), tzinfo=timezone.utc
+    )
     w_end = w_start + timedelta(days=7)
     is_pg = active_engine.dialect.name == "postgresql"
-    placeholders = ", ".join(f":ev_{idx}" for idx in range(len(MANDATORY_KPI_EVENT_TYPES)))
+    placeholders = ", ".join(
+        f":ev_{idx}" for idx in range(len(MANDATORY_KPI_EVENT_TYPES))
+    )
     ev_params = {f"ev_{idx}": ev for idx, ev in enumerate(MANDATORY_KPI_EVENT_TYPES)}
 
     with active_engine.connect() as conn:
@@ -461,23 +488,35 @@ def _update_pipeline_run_audit(
     if not assignments:
         return
 
-    sql = f"UPDATE reporting.pipeline_runs SET {', '.join(assignments)} WHERE run_id = :run_id"
+    sql = (
+        f"UPDATE reporting.pipeline_runs SET {', '.join(assignments)} "
+        "WHERE run_id = :run_id"
+    )
     with active_engine.begin() as conn:
         conn.execute(text(sql), params)
 
 
 # ---------------------------------------------------------------------------
-# Clave de caché determinista para la tarea de transformación costosa
+# Claves de caché deterministas para las tasks de transformación (TTL = 1 hora)
 # ---------------------------------------------------------------------------
 # Explicación de la política de caché (`cache_key_fn` + `cache_expiration`):
-# - Qué define la clave de caché: `weekly_transform_cache_key_fn` calcula un hash SHA-256
-#   sobre el lunes ISO objetivo (`week_start_iso`) y la representación JSON canónica de la
-#   lista de eventos extraídos (`raw_events` ordenados por `id` y `timestamp`). Si el conjunto
-#   de eventos de esa semana no ha cambiado, la clave coincide exactamente; si ingresa un
-#   evento tardío nuevo en `telemetry_events`, el hash cambia e invalida la caché de inmediato.
-# - Cuánto tiempo es válida: `timedelta(hours=1)` (1 hora), cumpliendo el requisito operativo
-#   de que si la task ya corrió exitosamente en la última hora sobre los mismos datos, Prefect
-#   reutilice el resultado sin repetir la agregación en Pandas.
+# - Qué define la clave de caché: `weekly_transform_cache_key_fn` y `_make_stage_cache_key_fn`
+#   calculan un hash SHA-256 sobre los parámetros de entrada serializados en JSON canónico
+#   (semana ISO objetivo + datos de entrada de la etapa). Si los datos no cambiaron, la clave
+#   coincide; si entra un evento tardío, el hash cambia e invalida la caché automáticamente.
+# - Cuánto tiempo es válida: `timedelta(hours=1)` (1 hora), evitando recomputar transformaciones
+#   costosas cuando el pipeline se dispara repetidamente dentro de la misma hora.
+def _make_stage_cache_key_fn(
+    stage_prefix: str,
+) -> Callable[[TaskRunContext, dict[str, Any]], str]:
+    def _cache_key_fn(_context: TaskRunContext, parameters: dict[str, Any]) -> str:
+        canonical = json.dumps(parameters, sort_keys=True, default=str)
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return f"{stage_prefix}_{digest}"
+
+    return _cache_key_fn
+
+
 def weekly_transform_cache_key_fn(
     _context: TaskRunContext,
     parameters: dict[str, Any],
@@ -498,7 +537,7 @@ def weekly_transform_cache_key_fn(
 
 
 # ---------------------------------------------------------------------------
-# Tasks de Prefect (Fases 1, 2 y 3)
+# Tasks de Prefect (Control, Extracción, Transformación modular, Carga, Eval)
 # ---------------------------------------------------------------------------
 
 # Justificación de reintentos (`retries=2, retry_delay_seconds=5`):
@@ -562,9 +601,7 @@ def acquire_run_lock_and_init_audit_task(
                         "timeout_minutes": STALE_LOCK_TIMEOUT_MINUTES,
                     }
                 )
-                err_expr = (
-                    "CAST(:err AS jsonb)" if is_pg else ":err"
-                )
+                err_expr = "CAST(:err AS jsonb)" if is_pg else ":err"
                 conn.execute(
                     text(
                         f"""
@@ -583,7 +620,6 @@ def acquire_run_lock_and_init_audit_task(
                     },
                 )
             else:
-                # Registrar intento omitido por lock activo sin competir por escribir en destino
                 skipped_err = _serialize_error_detail(
                     {
                         "phase": "initializing",
@@ -611,8 +647,12 @@ def acquire_run_lock_and_init_audit_task(
                         "run_id": run_id,
                         "pipeline_name": PIPELINE_NAME,
                         "target_week_start": target_monday if is_pg else week_start_iso,
-                        "window_start_utc": window_start if is_pg else _to_iso_utc(window_start),
-                        "window_end_utc": window_end if is_pg else _to_iso_utc(window_end),
+                        "window_start_utc": window_start
+                        if is_pg
+                        else _to_iso_utc(window_start),
+                        "window_end_utc": window_end
+                        if is_pg
+                        else _to_iso_utc(window_end),
                         "started_at": now_utc if is_pg else _to_iso_utc(now_utc),
                         "finished_at": now_utc if is_pg else _to_iso_utc(now_utc),
                         "triggered_by": triggered_by,
@@ -651,7 +691,9 @@ def acquire_run_lock_and_init_audit_task(
                 "run_id": run_id,
                 "pipeline_name": PIPELINE_NAME,
                 "target_week_start": target_monday if is_pg else week_start_iso,
-                "window_start_utc": window_start if is_pg else _to_iso_utc(window_start),
+                "window_start_utc": window_start
+                if is_pg
+                else _to_iso_utc(window_start),
                 "window_end_utc": window_end if is_pg else _to_iso_utc(window_end),
                 "started_at": now_utc if is_pg else _to_iso_utc(now_utc),
                 "triggered_by": triggered_by,
@@ -673,8 +715,7 @@ def acquire_run_lock_and_init_audit_task(
 # Justificación de reintentos (`retries=3, retry_delay_seconds=[5, 15, 45]`):
 # La extracción lee de `public.telemetry_events` en Supabase PostgreSQL a través de red.
 # 3 reintentos con espera progresiva (5 s, 15 s y 45 s; presupuesto total de 65 s) absorben
-# caídas transitorias de red, reconexiones del pooler o picos de lectura del lunes a las 06:00 UTC
-# sin saturar la base de datos con reintentos inmediatos.
+# caídas transitorias de red, reconexiones del pooler o picos de lectura del lunes a las 06:00 UTC.
 @task(
     name="extract_mandatory_telemetry_events_task",
     retries=3,
@@ -693,7 +734,9 @@ def extract_mandatory_telemetry_events_task(
     win_start_dt = datetime.fromisoformat(window_start_utc.replace("Z", "+00:00"))
     win_end_dt = datetime.fromisoformat(window_end_utc.replace("Z", "+00:00"))
 
-    placeholders = ", ".join(f":ev_{idx}" for idx in range(len(MANDATORY_KPI_EVENT_TYPES)))
+    placeholders = ", ".join(
+        f":ev_{idx}" for idx in range(len(MANDATORY_KPI_EVENT_TYPES))
+    )
     params: dict[str, Any] = {
         f"ev_{idx}": ev for idx, ev in enumerate(MANDATORY_KPI_EVENT_TYPES)
     }
@@ -746,7 +789,6 @@ def extract_mandatory_telemetry_events_task(
             }
         )
 
-    # Persistir snapshot crudo intermedio en `data/raw/` para trazabilidad y depuración
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     raw_snapshot_path = RAW_DIR / f"telemetry_events_{week_start_iso}.json"
     raw_snapshot_path.write_text(
@@ -763,11 +805,162 @@ def extract_mandatory_telemetry_events_task(
     return extracted
 
 
-# Explicación de caché en la transformación (`cache_key_fn` + `cache_expiration`):
-# `weekly_transform_cache_key_fn` genera una firma SHA-256 determinista combinando `week_start_iso`
-# y el contenido serializado de `raw_events`, con una expiración de 1 hora (`timedelta(hours=1)`).
-# Así evitamos recalcular agregaciones en Pandas si el pipeline se re-ejecuta dentro de la misma hora
-# sobre idénticos datos de entrada, pero recalculamos automáticamente si llegan nuevos eventos.
+# Mejora adicional de Observabilidad (Pregunta de diseño 3.3.A.1 — Silencio vs. ausencia real):
+# Si no se extrajeron eventos de negocio (`records_extracted == 0`), verifica si hubo señales
+# de vida en `telemetry_events` (`auth_login_succeeded` / `backoffice_section_viewed`) en la
+# misma ventana UTC para detectar una caída silenciosa de instrumentación en el backoffice.
+@task(
+    name="detect_telemetry_silence_anomaly_task",
+    retries=2,
+    retry_delay_seconds=5,
+)
+def detect_telemetry_silence_anomaly_task(
+    week_start_iso: str,
+    window_start_utc: str,
+    window_end_utc: str,
+    mandatory_events_count: int,
+) -> dict[str, Any] | None:
+    """Detecta posible caída silenciosa de captura si hubo actividad UI pero 0 eventos de almacén."""
+    if mandatory_events_count > 0:
+        return None
+
+    active_engine = get_reporting_engine()
+    is_pg = active_engine.dialect.name == "postgresql"
+    win_start_dt = datetime.fromisoformat(window_start_utc.replace("Z", "+00:00"))
+    win_end_dt = datetime.fromisoformat(window_end_utc.replace("Z", "+00:00"))
+
+    placeholders = ", ".join(
+        f":hb_{idx}" for idx in range(len(HEARTBEAT_ACTIVITY_EVENT_TYPES))
+    )
+    params: dict[str, Any] = {
+        f"hb_{idx}": ev for idx, ev in enumerate(HEARTBEAT_ACTIVITY_EVENT_TYPES)
+    }
+    params["window_start_utc"] = win_start_dt if is_pg else window_start_utc
+    params["window_end_utc"] = win_end_dt if is_pg else window_end_utc
+
+    with active_engine.connect() as conn:
+        heartbeat_count = conn.execute(
+            text(
+                f"""
+                SELECT COUNT(*) FROM telemetry_events
+                WHERE event_type IN ({placeholders})
+                  AND timestamp >= :window_start_utc
+                  AND timestamp < :window_end_utc
+                """
+            ),
+            params,
+        ).scalar()
+
+    hb_total = int(heartbeat_count or 0)
+    if hb_total > 0:
+        return {
+            "silent_capture_warning": True,
+            "week_start": week_start_iso,
+            "heartbeat_events_detected": hb_total,
+            "mandatory_warehouse_events": 0,
+            "message": (
+                "Se detectó actividad de usuarios en el backoffice sin eventos de órdenes de almacén; "
+                "revisar instrumentación de telemetría."
+            ),
+        }
+    return None
+
+
+@task(
+    name="deduplicate_and_normalize_warehouse_client_events_task",
+    cache_key_fn=_make_stage_cache_key_fn("dedup_norm_v1"),
+    cache_expiration=timedelta(hours=1),
+    persist_result=True,
+    result_serializer="json",
+)
+def deduplicate_and_normalize_warehouse_client_events_task(
+    week_start_iso: str,
+    raw_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Task 1 de transformación: deduplica por `eventId` y normaliza `(warehouse, client_id, week_start)`."""
+    target_monday = date.fromisoformat(week_start_iso)
+    return deduplicate_and_normalize_warehouse_client_events(
+        raw_events,
+        target_week_start=target_monday,
+    )
+
+
+@task(
+    name="compute_inbound_volume_and_outbound_throughput_task",
+    cache_key_fn=_make_stage_cache_key_fn("inbound_outbound_kpi_v1"),
+    cache_expiration=timedelta(hours=1),
+    persist_result=True,
+    result_serializer="json",
+)
+def compute_inbound_volume_and_outbound_throughput_task(
+    normalized_events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Task 2 de transformación: calcula 'Volumen de entrada' y 'Throughput de salida'."""
+    return compute_inbound_volume_and_outbound_throughput(normalized_events)
+
+
+@task(
+    name="compute_stockout_frequency_and_discrepancy_rate_task",
+    cache_key_fn=_make_stage_cache_key_fn("stockout_discrepancy_kpi_v1"),
+    cache_expiration=timedelta(hours=1),
+    persist_result=True,
+    result_serializer="json",
+)
+def compute_stockout_frequency_and_discrepancy_rate_task(
+    normalized_events: list[dict[str, Any]],
+    inbound_outbound_rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Task 3 de transformación: calcula 'Frecuencia de quiebre de stock' y 'Tasa de discrepancia'."""
+    return compute_stockout_frequency_and_discrepancy_rate(
+        normalized_events,
+        inbound_outbound_rows=inbound_outbound_rows,
+    )
+
+
+@task(
+    name="consolidate_and_stage_weekly_warehouse_client_kpis_task",
+    cache_key_fn=_make_stage_cache_key_fn("consolidate_weekly_kpis_v1"),
+    cache_expiration=timedelta(hours=1),
+    persist_result=True,
+    result_serializer="json",
+)
+def consolidate_and_stage_weekly_warehouse_client_kpis_task(
+    week_start_iso: str,
+    normalization_summary: dict[str, Any],
+    inbound_outbound_rows: list[dict[str, Any]],
+    stockout_discrepancy_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Task 4 de transformación: consolida los 4 KPIs y guarda artefacto intermedio en `data/process/staging/`."""
+    kpi_rows = consolidate_weekly_warehouse_client_kpis(
+        inbound_outbound_rows,
+        stockout_discrepancy_rows,
+    )
+
+    STAGING_DIR.mkdir(parents=True, exist_ok=True)
+    staging_path = STAGING_DIR / f"weekly_kpis_{week_start_iso}.json"
+    staging_payload = {
+        "week_start": week_start_iso,
+        "records_input": int(normalization_summary.get("records_input", 0)),
+        "records_deduplicated": int(
+            normalization_summary.get("records_deduplicated", 0)
+        ),
+        "records_rejected_quality": int(
+            normalization_summary.get("records_rejected_quality", 0)
+        ),
+        "records_valid": int(normalization_summary.get("records_valid", 0)),
+        "kpi_rows": kpi_rows,
+    }
+    staging_path.write_text(
+        json.dumps(staging_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    return {
+        **staging_payload,
+        "staging_artifact_path": str(staging_path),
+    }
+
+
 @task(
     name="transform_weekly_warehouse_client_kpis_task",
     cache_key_fn=weekly_transform_cache_key_fn,
@@ -779,7 +972,7 @@ def transform_weekly_warehouse_client_kpis_task(
     week_start_iso: str,
     raw_events: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Ejecuta la transformación pura en Pandas y persiste el artefacto intermedio en `data/process/staging/`."""
+    """Task unificada compatible de transformación (usada también por tests de regresión)."""
     target_monday = date.fromisoformat(week_start_iso)
     result = transform_events_to_weekly_kpis(
         raw_events,
@@ -800,7 +993,6 @@ def transform_weekly_warehouse_client_kpis_task(
         json.dumps(staging_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-
     return {
         **staging_payload,
         "staging_artifact_path": str(staging_path),
@@ -865,11 +1057,11 @@ def upsert_weekly_performance_and_finalize_run_task(
     )
 
     with active_engine.begin() as conn:
-        # Reconciliar posibles tuplas huérfanas de esa misma semana que ya no existan en el recálculo limpio
         if not kpi_rows:
             conn.execute(
                 text(
-                    "DELETE FROM reporting.weekly_warehouse_client_performance WHERE week_start = :week_start"
+                    "DELETE FROM reporting.weekly_warehouse_client_performance "
+                    "WHERE week_start = :week_start"
                 ),
                 {"week_start": target_monday if is_pg else week_start_iso},
             )
@@ -934,6 +1126,7 @@ def export_pipeline_eval_snapshot_task(
     week_start_iso: str,
     transformation_payload: dict[str, Any],
     rows_upserted: int,
+    silence_anomaly_warning: dict[str, Any] | None = None,
     simulate_failure: bool = False,
 ) -> dict[str, Any]:
     """Paso opcional / no crítico: genera un snapshot de validación de calidad de KPIs en `data/eval/`."""
@@ -944,7 +1137,7 @@ def export_pipeline_eval_snapshot_task(
 
     kpi_rows: list[dict[str, Any]] = list(transformation_payload.get("kpi_rows") or [])
     seen_grains: set[tuple[str, str]] = set()
-    invariant_Checks = {
+    invariant_checks = {
         "valid_warehouses_only": True,
         "non_negative_counts_and_rates": True,
         "unique_warehouse_client_grain": True,
@@ -953,17 +1146,17 @@ def export_pipeline_eval_snapshot_task(
         wh = str(row.get("warehouse", ""))
         cid = str(row.get("client_id", ""))
         if wh not in VALID_WAREHOUSES or not cid:
-            invariant_Checks["valid_warehouses_only"] = False
+            invariant_checks["valid_warehouses_only"] = False
         if (
             int(row.get("inbound_units_count", 0)) < 0
             or int(row.get("outbound_orders_count", 0)) < 0
             or int(row.get("stockout_events_count", 0)) < 0
             or float(row.get("discrepancy_rate", 0.0)) < 0.0
         ):
-            invariant_Checks["non_negative_counts_and_rates"] = False
+            invariant_checks["non_negative_counts_and_rates"] = False
         grain = (wh, cid)
         if grain in seen_grains:
-            invariant_Checks["unique_warehouse_client_grain"] = False
+            invariant_checks["unique_warehouse_client_grain"] = False
         seen_grains.add(grain)
 
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -978,8 +1171,9 @@ def export_pipeline_eval_snapshot_task(
         "records_rejected_quality": transformation_payload.get(
             "records_rejected_quality", 0
         ),
-        "invariants": invariant_Checks,
-        "all_invariants_passed": all(invariant_Checks.values()),
+        "invariants": invariant_checks,
+        "all_invariants_passed": all(invariant_checks.values()),
+        "silence_anomaly_warning": silence_anomaly_warning,
     }
     eval_path.write_text(
         json.dumps(eval_report, ensure_ascii=False, indent=2),
@@ -988,11 +1182,104 @@ def export_pipeline_eval_snapshot_task(
     return {
         "eval_snapshot_path": str(eval_path),
         "all_invariants_passed": eval_report["all_invariants_passed"],
+        "silence_anomaly_warning": silence_anomaly_warning,
     }
 
 
 # ---------------------------------------------------------------------------
-# Flows de Prefect (Principal + Backfill Multi-Semana)
+# Subflows Independientes y Reutilizables (`@flow` — Parte 3)
+# ---------------------------------------------------------------------------
+
+
+@flow(name="extract_warehouse_client_telemetry_events_subflow")
+def extract_warehouse_client_telemetry_events_subflow(
+    run_id: str,
+    week_start_iso: str,
+    window_start_utc: str,
+    window_end_utc: str,
+) -> dict[str, Any]:
+    """Subflow 1 (Extracción): consulta `telemetry_events` en modo solo lectura y verifica señales de vida."""
+    raw_events = extract_mandatory_telemetry_events_task(
+        run_id=run_id,
+        week_start_iso=week_start_iso,
+        window_start_utc=window_start_utc,
+        window_end_utc=window_end_utc,
+    )
+    silence_warning = detect_telemetry_silence_anomaly_task(
+        week_start_iso=week_start_iso,
+        window_start_utc=window_start_utc,
+        window_end_utc=window_end_utc,
+        mandatory_events_count=len(raw_events),
+    )
+    return {
+        "raw_events": raw_events,
+        "records_extracted": len(raw_events),
+        "silence_anomaly_warning": silence_warning,
+    }
+
+
+@flow(name="transform_weekly_warehouse_client_kpis_subflow")
+def transform_weekly_warehouse_client_kpis_subflow(
+    week_start_iso: str,
+    raw_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Subflow 2 (Transformación): normaliza eventos y calcula los 4 KPIs semanales por almacén y cliente."""
+    normalization_summary = deduplicate_and_normalize_warehouse_client_events_task(
+        week_start_iso=week_start_iso,
+        raw_events=raw_events,
+    )
+    normalized_events = list(normalization_summary.get("normalized_events") or [])
+    inbound_outbound_rows = compute_inbound_volume_and_outbound_throughput_task(
+        normalized_events=normalized_events,
+    )
+    stockout_discrepancy_rows = compute_stockout_frequency_and_discrepancy_rate_task(
+        normalized_events=normalized_events,
+        inbound_outbound_rows=inbound_outbound_rows,
+    )
+    return consolidate_and_stage_weekly_warehouse_client_kpis_task(
+        week_start_iso=week_start_iso,
+        normalization_summary=normalization_summary,
+        inbound_outbound_rows=inbound_outbound_rows,
+        stockout_discrepancy_rows=stockout_discrepancy_rows,
+    )
+
+
+@flow(name="load_weekly_warehouse_client_performance_subflow")
+def load_weekly_warehouse_client_performance_subflow(
+    run_id: str,
+    week_start_iso: str,
+    transformation_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Subflow 3 (Carga): ejecuta el UPSERT idempotente en `reporting.weekly_warehouse_client_performance`."""
+    return upsert_weekly_performance_and_finalize_run_task(
+        run_id=run_id,
+        week_start_iso=week_start_iso,
+        transformation_payload=transformation_payload,
+    )
+
+
+@flow(name="publish_weekly_kpis_eval_snapshot_subflow")
+def publish_weekly_kpis_eval_snapshot_subflow(
+    run_id: str,
+    week_start_iso: str,
+    transformation_payload: dict[str, Any],
+    rows_upserted: int,
+    silence_anomaly_warning: dict[str, Any] | None = None,
+    simulate_failure: bool = False,
+) -> dict[str, Any]:
+    """Subflow 4 (Opcional / No Crítico): publica el snapshot de validación en `data/eval/`."""
+    return export_pipeline_eval_snapshot_task(
+        run_id=run_id,
+        week_start_iso=week_start_iso,
+        transformation_payload=transformation_payload,
+        rows_upserted=rows_upserted,
+        silence_anomaly_warning=silence_anomaly_warning,
+        simulate_failure=simulate_failure,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Flows Principales (Orquestador Semanal + Backfill Multi-Semana)
 # ---------------------------------------------------------------------------
 
 
@@ -1003,7 +1290,7 @@ def run_weekly_warehouse_client_performance_flow(
     simulate_optional_eval_failure: bool = False,
     raise_on_locked: bool = False,
 ) -> dict[str, Any]:
-    """Orquesta extremo a extremo `Extract -> Transform -> Load` + snapshot opcional resiliente."""
+    """Orquesta los subflows Extract -> Transform -> Load -> Eval Snapshot sin contener su lógica interna."""
     flow_logger = get_run_logger()
     active_engine = get_reporting_engine()
     target_monday = resolve_target_week_start(week_start, engine=active_engine)
@@ -1031,15 +1318,19 @@ def run_weekly_warehouse_client_performance_flow(
 
     current_phase = "extracting"
     try:
-        raw_events = extract_mandatory_telemetry_events_task(
+        # Subflow 1: Extracción desde public.telemetry_events + detección de silencio
+        extraction_output = extract_warehouse_client_telemetry_events_subflow(
             run_id=run_id,
             week_start_iso=week_start_iso,
             window_start_utc=str(lock_info["window_start_utc"]),
             window_end_utc=str(lock_info["window_end_utc"]),
         )
+        raw_events = list(extraction_output["raw_events"])
+        silence_warning = extraction_output.get("silence_anomaly_warning")
 
+        # Subflow 2: Transformación modular en 4 tasks cacheadas (1 h)
         current_phase = "transforming"
-        transformed = transform_weekly_warehouse_client_kpis_task(
+        transformed = transform_weekly_warehouse_client_kpis_subflow(
             week_start_iso=week_start_iso,
             raw_events=raw_events,
         )
@@ -1051,35 +1342,41 @@ def run_weekly_warehouse_client_performance_flow(
             engine=active_engine,
         )
 
+        # Subflow 3: Carga idempotente en reporting.weekly_warehouse_client_performance
         current_phase = "loading"
-        load_result = upsert_weekly_performance_and_finalize_run_task(
+        load_result = load_weekly_warehouse_client_performance_subflow(
             run_id=run_id,
             week_start_iso=week_start_iso,
             transformation_payload=transformed,
         )
 
-        # Paso opcional / no crítico invocado con `return_state=True`:
-        # Si la generación del snapshot secundario en `data/eval/` falla, capturamos el State
-        # fallido explícitamente sin interrumpir ni revertir el ETL principal ya cargado en `reporting`.
-        optional_warning: dict[str, Any] | None = None
-        eval_state = export_pipeline_eval_snapshot_task(
+        # Subflow 4 (opcional / no crítico) invocado con `return_state=True`:
+        # Si falla la publicación del snapshot secundario en `data/eval/`, capturamos el State
+        # fallido explícitamente sin interrumpir ni revertir la carga principal ya persistida.
+        run_warnings: dict[str, Any] | None = (
+            dict(silence_warning) if isinstance(silence_warning, dict) else None
+        )
+        eval_state = publish_weekly_kpis_eval_snapshot_subflow(
             run_id=run_id,
             week_start_iso=week_start_iso,
             transformation_payload=transformed,
             rows_upserted=int(load_result["rows_upserted"]),
+            silence_anomaly_warning=silence_warning,
             simulate_failure=simulate_optional_eval_failure,
             return_state=True,
         )
         if eval_state.is_failed():
             opt_exc = eval_state.result(raise_on_failure=False)
             flow_logger.warning(
-                "Task opcional export_pipeline_eval_snapshot_task falló pero el flow continúa: %s",
+                "Subflow opcional publish_weekly_kpis_eval_snapshot_subflow falló pero el flow principal continúa: %s",
                 opt_exc,
             )
-            optional_warning = {
+            run_warnings = {
+                **(run_warnings or {}),
                 "non_critical_warning": True,
                 "optional_task": "export_pipeline_eval_snapshot_task",
-                "exception_type": type(opt_exc).__name__ if opt_exc else "TaskFailed",
+                "optional_subflow": "publish_weekly_kpis_eval_snapshot_subflow",
+                "exception_type": type(opt_exc).__name__ if opt_exc else "SubflowFailed",
                 "message": str(opt_exc),
             }
 
@@ -1092,7 +1389,7 @@ def run_weekly_warehouse_client_performance_flow(
             records_extracted=int(transformed["records_input"]),
             records_deduplicated=int(transformed["records_deduplicated"]),
             rows_upserted=int(load_result["rows_upserted"]),
-            error_detail=optional_warning,
+            error_detail=run_warnings,
             engine=active_engine,
         )
 
@@ -1151,7 +1448,9 @@ def backfill_weekly_warehouse_performance_flow(
     start_monday = _parse_week_start_input(start_week)
     end_monday = _parse_week_start_input(end_week)
     if start_monday is None or end_monday is None:
-        raise ValueError("start_week y end_week deben ser fechas ISO válidas (YYYY-MM-DD).")
+        raise ValueError(
+            "start_week y end_week deben ser fechas ISO válidas (YYYY-MM-DD)."
+        )
     if start_monday > end_monday:
         raise ValueError("start_week no puede ser posterior a end_week.")
 
