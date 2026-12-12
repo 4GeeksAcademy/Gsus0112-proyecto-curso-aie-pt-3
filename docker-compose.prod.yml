@@ -21,5 +21,8 @@ services:
       - api_data:/data
     restart: unless-stopped
 
+  scheduler:
+    restart: unless-stopped
+
 volumes:
   api_data:

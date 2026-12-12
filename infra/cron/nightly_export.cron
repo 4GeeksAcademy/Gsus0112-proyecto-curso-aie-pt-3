@@ -1,0 +1,8 @@
+# Ticket #DEV-53 — TrackFlow Nightly Telemetry Export & Pipeline Trigger
+# Expresión cron: 0 2 * * * (todos los días a las 02:00 UTC).
+# Justificación: Garantiza que el día calendario UTC anterior ("ayer") esté cerrado con
+# margen para lotes tardíos, ejecutándose fuera de horario pico antes de la apertura de Zaragoza.
+SHELL=/bin/sh
+PATH=/usr/local/bin:/usr/bin:/bin
+
+0 2 * * * root cd /app && /bin/sh -c 'set -a && [ -f /app/.cron.env ] && . /app/.cron.env; set +a; /usr/local/bin/python scripts/nightly_export.py >> /app/data/eval/nightly_export.log 2>&1'
