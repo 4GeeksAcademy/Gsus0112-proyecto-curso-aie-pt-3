@@ -35,4 +35,4 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["services.api*", "services.telemetry*", "services.reporting*", "data*"]
+include = ["services*", "data*"]

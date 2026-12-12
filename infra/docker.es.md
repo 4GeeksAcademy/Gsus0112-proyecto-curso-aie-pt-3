@@ -6,6 +6,7 @@
 |----------|-------|---------|-------------|
 | `uis` | `./uis` (`node:22-alpine`) | 3000 (website), 3001 (backoffice) | `start.sh` → `next dev` en ambas apps |
 | `api` | `./services` (`python:3.12-slim` + `uv`) | 8000 | `uvicorn services.api.main:app --reload` |
+| `scheduler` | `.` (`infra/scheduler/Dockerfile`) | — | `cron -f` (`0 2 * * *` → `python scripts/nightly_export.py`) |
 
 - Red Docker con nombre explícito: `trackflow-net`.
 - El navegador llama al backoffice en `/backend/*` y Next.js reenvía la petición a `http://api:8000` (**nombre de servicio**, nunca `localhost`).

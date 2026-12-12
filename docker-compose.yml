@@ -67,6 +67,22 @@ services:
     networks:
       - trackflow-net
 
+  # ---------------------------------------------------------------------------
+  # Contenedor scheduler dedicado (cronjob nocturno 02:00 UTC, separado de FastAPI)
+  # ---------------------------------------------------------------------------
+  scheduler:
+    build:
+      context: .
+      dockerfile: infra/scheduler/Dockerfile
+    container_name: trackflow-scheduler
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+    networks:
+      - trackflow-net
+
 networks:
   trackflow-net:
     name: trackflow-net
