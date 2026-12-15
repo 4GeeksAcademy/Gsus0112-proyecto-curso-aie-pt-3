@@ -37,6 +37,29 @@ Run one of these commands from the repository root to validate TypeScript withou
 
 ---
 
+## Async Task Worker (Redis + Celery + Flower)
+
+Heavy reporting jobs (`POST /reporting/pipeline-runs` → `202 Accepted`) are queued on Redis and processed by an independent Celery worker process defined in [`services/celery_app.py`](./services/celery_app.py). Failures exceeding `max_retries=3` (with exponential backoff) are recorded in `public.dead_letter_tasks` ([`services/dlq.py`](./services/dlq.py)).
+
+- **Start full stack with worker, Redis & Flower (Docker):**
+  ```bash
+  docker compose up -d --build redis worker flower api
+  ```
+- **Start worker standalone (local Python env):**
+  ```bash
+  celery -A services.celery_app worker --loglevel=info
+  ```
+- **Monitor tasks in Flower:** open `http://localhost:5555`
+- **Stop worker:**
+  ```bash
+  # With Docker Compose:
+  docker compose stop worker flower
+  # Or press Ctrl+C in the local terminal running the worker
+  ```
+- **Check task status via API:** `GET /tasks/{task_id}` returns `pending`, `started`, `success`, or `failure`.
+
+---
+
 ## How to think about this monorepo
 
 You are building **one company** across many milestones and projects. Each top-level folder has a **single responsibility** — like a real engineering team repo.

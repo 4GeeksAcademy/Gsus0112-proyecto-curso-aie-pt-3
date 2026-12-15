@@ -46,6 +46,25 @@ services:
       - trackflow-net
 
   # ---------------------------------------------------------------------------
+  # Broker Redis para Celery (Ticket #DEV-55) — politica noeviction
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: trackflow-redis
+    command: ["redis-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - trackflow-net
+
+  # ---------------------------------------------------------------------------
   # Servicio FastAPI (TinyDB para auth + Supabase/PostgreSQL para inventario)
   # ---------------------------------------------------------------------------
   api:
@@ -53,17 +72,75 @@ services:
       context: ./services
       additional_contexts:
         packages: ./packages
+        data: ./data
     container_name: trackflow-api
     env_file:
       - path: .env
         required: false
     environment:
       WATCHFILES_FORCE_POLLING: "true"
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8000:8000"
     volumes:
       - ./services:/app/services
       - ./packages:/app/packages
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - trackflow-net
+
+  # ---------------------------------------------------------------------------
+  # Worker Celery independiente (Ticket #DEV-55 — proceso separado de FastAPI)
+  # ---------------------------------------------------------------------------
+  worker:
+    build:
+      context: .
+      dockerfile: infra/worker/Dockerfile
+    container_name: trackflow-worker
+    command: ["celery", "-A", "services.celery_app", "worker", "--loglevel=info"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./services:/app/services
+      - ./packages:/app/packages
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - trackflow-net
+
+  # ---------------------------------------------------------------------------
+  # Flower — monitoreo en tiempo real de colas y tareas Celery (puerto 5555)
+  # ---------------------------------------------------------------------------
+  flower:
+    build:
+      context: .
+      dockerfile: infra/worker/Dockerfile
+    container_name: trackflow-flower
+    command: ["celery", "-A", "services.celery_app", "flower", "--port=5555"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "5555:5555"
+    volumes:
+      - ./services:/app/services
+      - ./packages:/app/packages
+      - ./data:/app/data
+    depends_on:
+      redis:
+        condition: service_healthy
+      worker:
+        condition: service_started
     networks:
       - trackflow-net
 
@@ -93,3 +170,4 @@ volumes:
   backoffice_node_modules:
   website_next:
   backoffice_next:
+  redis_data:

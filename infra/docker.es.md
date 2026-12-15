@@ -6,6 +6,9 @@
 |----------|-------|---------|-------------|
 | `uis` | `./uis` (`node:22-alpine`) | 3000 (website), 3001 (backoffice) | `start.sh` → `next dev` en ambas apps |
 | `api` | `./services` (`python:3.12-slim` + `uv`) | 8000 | `uvicorn services.api.main:app --reload` |
+| `redis` | `redis:7-alpine` | 6379 | Broker y backend de resultados (`--maxmemory-policy noeviction`) |
+| `worker` | `.` (`infra/worker/Dockerfile`) | — | `celery -A services.celery_app worker --loglevel=info` |
+| `flower` | `.` (`infra/worker/Dockerfile`) | 5555 | Dashboard Flower de monitoreo Celery (`--port=5555`) |
 | `scheduler` | `.` (`infra/scheduler/Dockerfile`) | — | `cron -f` (`0 2 * * *` → `python scripts/nightly_export.py`) |
 
 - Red Docker con nombre explícito: `trackflow-net`.
@@ -22,6 +25,13 @@ docker compose up --build
 - Website: http://localhost:3000
 - Backoffice: http://localhost:3001
 - API (Swagger): http://localhost:8000/docs
+- Flower (Celery Monitor): http://localhost:5555
+
+Para detener únicamente el worker Celery y Flower sin apagar Redis ni la API:
+
+```bash
+docker compose stop worker flower
+```
 
 Los cambios en `uis/website`, `uis/backoffice`, `services/` y `packages/` se reflejan sin reconstruir la imagen (bind mounts + polling).
 

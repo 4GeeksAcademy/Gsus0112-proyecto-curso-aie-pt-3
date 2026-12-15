@@ -148,7 +148,12 @@ def test_every_endpoint_declares_explicit_schema_in_openapi_and_separates_input_
                 continue
 
             # Todos los demás endpoints deben tener un response_model explícito ($ref o array de $ref)
-            success_code = "201" if "201" in responses else "200"
+            if "202" in responses:
+                success_code = "202"
+            elif "201" in responses:
+                success_code = "201"
+            else:
+                success_code = "200"
             json_schema = responses[success_code]["content"]["application/json"]["schema"]
             has_explicit_ref = "$ref" in json_schema or (
                 json_schema.get("type") == "array"
@@ -167,7 +172,7 @@ def test_every_endpoint_declares_explicit_schema_in_openapi_and_separates_input_
                     f"{method.upper()} {path} reutiliza un esquema de salida/BD como entrada: {ref_name}"
                 )
 
-    assert total_operations == 36
+    assert total_operations == 37
 
 
 def test_auth_and_registration_never_expose_passwords_tokens_or_unauthenticated_email(
