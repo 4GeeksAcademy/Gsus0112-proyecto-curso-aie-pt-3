@@ -21,6 +21,8 @@ dependencies = [
     "psycopg2-binary>=2.9.13",
     "pandas>=2.2,<4",
     "prefect>=3",
+    "scikit-learn>=1.9.1",
+    "matplotlib>=3.11.2",
 ]
 
 [project.scripts]

@@ -37,6 +37,25 @@ Run one of these commands from the repository root to validate TypeScript withou
 
 ---
 
+## Sales Forecasting Regression Model
+
+The TrackFlow sales forecasting module ([`data/process/sales_forecast.py`](./data/process/sales_forecast.py) and [`scripts/train_sales_forecast.py`](./scripts/train_sales_forecast.py)) trains a **`RandomForestRegressor`** (`random_state=42`) on the first **8 years (`2016–2023`)** of `data/raw/trackflow_sales.csv` and evaluates on the **2 most recent unseen years (`2024–2025`)** with zero future data leakage (strict `.shift(k)` causal lags and train-only `StandardScaler`).
+
+- **Why Random Forest over XGBoost:** With ~81 effective monthly training observations and Finance's priority on explainability plus natural tree-ensemble variability bands (`P10–P90`), bagging parallel trees minimizes overfitting without heavy hyperparameter tuning.
+- **Test Metrics (`2024–2025`, 24 months) & why low MSE alone is not enough:**
+  - **MSE (`3,771,138,372.43 EUR²` / `RMSE = €61,409.60`, `4.73%` of mean revenue):** Measures squared error magnitude; quadratic `EUR²` units are hard for stakeholders to interpret alone and ignore ordering or drift.
+  - **Gini (`0.8707`):** Measures ranking power to separate low-season dips (February) from Nov–Dec peaks.
+  - **K2 / R² Score (`0.8712`, D'Agostino $K^2 = 0.3800$, $p = 0.8270$):** Measures variance explained on unseen months and residual Gaussian normality.
+  - **PSI (`2.2304` revenue level / `1.6721` YoY):** Detects distribution shift between 2016–2023 and 2024–2025 caused by continuous ~6% annual growth.
+- **Run & verify:**
+  ```bash
+  python scripts/train_sales_forecast.py
+  python -m pytest tests/pipelines/test_sales_forecast.py -v
+  ```
+  Full details in [`docs/sales-forecasting.md`](./docs/sales-forecasting.md).
+
+---
+
 ## How to think about this monorepo
 
 You are building **one company** across many milestones and projects. Each top-level folder has a **single responsibility** — like a real engineering team repo.
