@@ -1,0 +1,72 @@
+[
+  {
+    "id": "q1-sla-peak-demand",
+    "question": "¿TrackFlow garantiza el SLA del 90% durante Black Friday, Navidad o rebajas de enero?",
+    "expected_source_document": "sla-delivery",
+    "expected_section_keywords": ["alta demanda", "Black Friday", "40%"],
+    "notes": "Cubre restricción de picos de demanda (Black Friday / Rebajas) en trackflow-sla-delivery.es.md"
+  },
+  {
+    "id": "q2-sla-express-international",
+    "question": "¿Cuántos días hábiles tarda un envío express en California y un envío internacional entre Estados Unidos y España?",
+    "expected_source_document": "sla-delivery",
+    "expected_section_keywords": ["24 a 48 horas", "7 a 12 días", "aduana"],
+    "notes": "Cubre plazos de servicio estándar, express e internacional"
+  },
+  {
+    "id": "q3-sla-compensation",
+    "question": "¿Qué compensación corresponde si el SLA mensual de entregas a tiempo cae por debajo del 90% durante dos meses seguidos?",
+    "expected_source_document": "sla-delivery",
+    "expected_section_keywords": ["90%", "compensación", "5%"],
+    "notes": "Cubre compensación contractual del 5%"
+  },
+  {
+    "id": "q4-returns-window",
+    "question": "¿Cuál es la ventana de devolución estándar desde la entrega?",
+    "expected_source_document": "returns-policy",
+    "expected_section_keywords": ["30 días", "entrega"],
+    "notes": "Cubre ventana estándar de 30 días"
+  },
+  {
+    "id": "q5-returns-international",
+    "question": "¿Las devoluciones internacionales compradas en España y devueltas en EE. UU. se procesan de forma automática?",
+    "expected_source_document": "returns-policy",
+    "expected_section_keywords": ["Sofía Ramos", "manual", "internacionales"],
+    "notes": "Cubre devoluciones internacionales manuales"
+  },
+  {
+    "id": "q6-returns-costs",
+    "question": "¿Quién paga el costo de envío de una devolución si el producto llegó dañado por error de TrackFlow?",
+    "expected_source_document": "returns-policy",
+    "expected_section_keywords": ["TrackFlow lo asume", "error de TrackFlow"],
+    "notes": "Cubre responsabilidad de costos de devolución"
+  },
+  {
+    "id": "q7-carrier-aragon-rural",
+    "question": "¿Qué transportista cubre mejor las zonas rurales de Aragón y cuál conviene para paquetes menores a 2 kg en España?",
+    "expected_source_document": "carrier-coverage",
+    "expected_section_keywords": ["SEUR", "Aragón", "MRW"],
+    "notes": "Cubre transportistas de España/Zaragoza"
+  },
+  {
+    "id": "q8-carrier-us-heavy-intl",
+    "question": "¿Qué transportista usamos en Los Ángeles para paquetes pesados mayores a 5 kg y cuál para envíos internacionales?",
+    "expected_source_document": "carrier-coverage",
+    "expected_section_keywords": ["UPS", "5 kg", "DHL"],
+    "notes": "Cubre transportistas de Estados Unidos/Los Ángeles"
+  },
+  {
+    "id": "q9-carrier-exception-approval",
+    "question": "¿Puede un account manager seleccionar manualmente un transportista específico para una marca cliente?",
+    "expected_source_document": "carrier-coverage",
+    "expected_section_keywords": ["Carlos Vega", "sistema", "excepción"],
+    "notes": "Cubre regla de selección y aprobación de Carlos Vega"
+  },
+  {
+    "id": "q10-storage-rates-discount",
+    "question": "¿Cuánto cuesta el almacenamiento por metro cúbico en Los Ángeles y Zaragoza, y qué pasa si un cliente de más de 50 m³ pide descuento?",
+    "expected_source_document": "storage-pricing",
+    "expected_section_keywords": ["18 USD", "16 EUR", "Miguel Torres"],
+    "notes": "Cubre tarifas estándar, periodo de gracia y aprobación de Miguel Torres"
+  }
+]

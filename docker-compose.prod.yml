@@ -24,5 +24,8 @@ services:
   scheduler:
     restart: unless-stopped
 
+  qdrant:
+    restart: unless-stopped
+
 volumes:
   api_data:

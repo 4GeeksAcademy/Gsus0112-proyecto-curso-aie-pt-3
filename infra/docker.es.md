@@ -5,6 +5,7 @@
 | Servicio | Build | Puertos | Qué ejecuta |
 |----------|-------|---------|-------------|
 | `uis` | `./uis` (`node:22-alpine`) | 3000 (website), 3001 (backoffice) | `start.sh` → `next dev` en ambas apps |
+| `qdrant` | `qdrant/qdrant:latest` | 6333 (HTTP), 6334 (gRPC) | Base de datos vectorial Qdrant para RAG (`trackflow_knowledge`) |
 | `api` | `./services` (`python:3.12-slim` + `uv`) | 8000 | `uvicorn services.api.main:app --reload` |
 | `scheduler` | `.` (`infra/scheduler/Dockerfile`) | — | `cron -f` (`0 2 * * *` → `python scripts/nightly_export.py`) |
 

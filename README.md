@@ -56,6 +56,16 @@ The TrackFlow sales forecasting module ([`data/process/sales_forecast.py`](./dat
 
 ---
 
+## RAG Knowledge Base (Qdrant + FastAPI + Backoffice)
+
+TrackFlow's commercial knowledge base indexes the 4 official domain documents in [`docs/company-knowledge-base/`](./docs/company-knowledge-base/) into Qdrant (`trackflow_knowledge`) without orchestration frameworks:
+- **Setup & Embeddings (`data/process/rag.py`):** Semantic chunking (`>= 3` chunks/doc), deterministic UUIDv5 upsert (`setup()`), and dedicated embedding model (`embed()`).
+- **Retrieval & Generation (`data/pipelines/rag.py`):** Cosine similarity filtering (`retrieve(query, k=5, min_score=0.35)`), decoupled `generate_answer(question, context)`, and `query(question)`.
+- **API & UI:** `POST /knowledge/query` (`{"question": "..."}` → `{"answer": "..."}`) consumed by the backoffice assistant at [`/knowledge`](./uis/backoffice/app/knowledge/page.tsx).
+- **Design Doc & Eval:** [`docs/rag/rag-design.md`](./docs/rag/rag-design.md), `python data/eval/evaluate_rag_retrieval.py`, and `python -m pytest tests/pipelines/test_rag.py`.
+
+---
+
 ## How to think about this monorepo
 
 You are building **one company** across many milestones and projects. Each top-level folder has a **single responsibility** — like a real engineering team repo.
