@@ -21,6 +21,8 @@ RUN uv pip install --system --no-cache -r /tmp/requirements.txt
 # para que funcionen los imports "services.api..." y "packages.shared...".
 COPY . /app/services
 COPY --from=packages . /app/packages
+COPY --from=data . /app/data
+COPY --from=docs . /app/docs
 
 EXPOSE 8000
 

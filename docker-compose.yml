@@ -46,6 +46,20 @@ services:
       - trackflow-net
 
   # ---------------------------------------------------------------------------
+  # Base de datos vectorial Qdrant para RAG y Base de Conocimiento (Hito 7)
+  # ---------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: trackflow-qdrant
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - trackflow-net
+
+  # ---------------------------------------------------------------------------
   # Servicio FastAPI (TinyDB para auth + Supabase/PostgreSQL para inventario)
   # ---------------------------------------------------------------------------
   api:
@@ -53,17 +67,24 @@ services:
       context: ./services
       additional_contexts:
         packages: ./packages
+        data: ./data
+        docs: ./docs
     container_name: trackflow-api
     env_file:
       - path: .env
         required: false
     environment:
       WATCHFILES_FORCE_POLLING: "true"
+      QDRANT_URL: http://qdrant:6333
     ports:
       - "8000:8000"
     volumes:
       - ./services:/app/services
       - ./packages:/app/packages
+      - ./data:/app/data
+      - ./docs:/app/docs
+    depends_on:
+      - qdrant
     networks:
       - trackflow-net
 
@@ -93,3 +114,4 @@ volumes:
   backoffice_node_modules:
   website_next:
   backoffice_next:
+  qdrant_data:

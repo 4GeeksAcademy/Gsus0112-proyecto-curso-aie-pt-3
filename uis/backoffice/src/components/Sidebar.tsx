@@ -19,6 +19,7 @@ const navigation = [
   { label: 'Clientes', icon: '👥', href: '#clientes' },
   { label: 'Directorio de Proveedores', icon: '🏢', href: '/suppliers' },
   { label: 'Reporte de Negocio (KPIs)', icon: '📊', href: '/reporting' },
+  { label: 'Asistente Comercial (RAG)', icon: '🧠', href: '/knowledge' },
   { label: 'Radar Técnico (Telemetría)', icon: '📡', href: '/telemetry' },
 ];
 

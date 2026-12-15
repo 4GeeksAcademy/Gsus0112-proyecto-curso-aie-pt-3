@@ -21,5 +21,7 @@ data/raw/*.json
 data/raw/*.sqlite*
 data/process/staging/
 data/eval/*.json
-data/eval/*.jsonl
+!data/eval/test-queries.json
+data/eval/*.json
+!data/eval/test-queries.jsonl
 data/eval/*.log

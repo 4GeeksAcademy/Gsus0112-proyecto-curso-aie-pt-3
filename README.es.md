@@ -290,6 +290,16 @@ El módulo de pronóstico de ventas de TrackFlow ([`data/process/sales_forecast.
 
 ---
 
+## RAG y Base de Conocimiento (Qdrant + FastAPI + Backoffice)
+
+La base de conocimiento comercial de TrackFlow indexa los 4 documentos oficiales de [`docs/company-knowledge-base/`](./docs/company-knowledge-base/) en Qdrant (`trackflow_knowledge`) directamente con el SDK oficial, sin frameworks:
+- **Indexación y Embeddings ([`data/process/rag.py`](./data/process/rag.py)):** Chunking semántico (`setup()`, ≥ 3 chunks por documento, upsert idempotente con UUIDv5) y modelo de embeddings dedicado (`embed()`).
+- **Recuperación y Generación ([`data/pipelines/rag.py`](./data/pipelines/rag.py)):** Filtrado por umbral coseno (`retrieve(query, k=5, min_score=0.35)`), generación separada (`generate_answer()`) y orquestación (`query()`).
+- **API e Interfaz:** `POST /knowledge/query` (`{"question": "..."}` → `{"answer": "..."}`) conectado a [`uis/backoffice/app/knowledge/page.tsx`](./uis/backoffice/app/knowledge/page.tsx).
+- **Diseño y Evaluación:** [`docs/rag/rag-design.md`](./docs/rag/rag-design.md), `python data/eval/evaluate_rag_retrieval.py` (`Recall@3 >= 80%`) y `python -m pytest tests/pipelines/test_rag.py`.
+
+---
+
 ## Estructura del repositorio (árbol)
 
 ```text
