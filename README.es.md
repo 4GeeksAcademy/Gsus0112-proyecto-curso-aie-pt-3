@@ -271,6 +271,25 @@ Guía rápida de decisión:
 
 ---
 
+## Predicción de Ventas con Modelo de Regresión
+
+El módulo de pronóstico de ventas de TrackFlow ([`data/process/sales_forecast.py`](./data/process/sales_forecast.py) y [`scripts/train_sales_forecast.py`](./scripts/train_sales_forecast.py)) entrena un modelo **`RandomForestRegressor`** (`random_state=42`) con los primeros **8 años (`2016–2023`)** de `data/raw/trackflow_sales.csv` y evalúa sobre los **2 años más recientes (`2024–2025`)** sin fuga de datos (rezagos causales `.shift(k)` y `StandardScaler` ajustado solo en entrenamiento).
+
+- **Criterio Random Forest vs XGBoost:** Con ~81 meses efectivos de entrenamiento y el foco de Finanzas/Dirección en explicabilidad e intervalos de variabilidad (`P10–P90`), Random Forest evita sobreajustar ruido mensual frente al boosting secuencial y entrega incertidumbre natural entre sus 300 árboles.
+- **Métricas en prueba (`2024–2025`) y por qué un MSE bajo no basta por sí solo:**
+  - **MSE (`3,771,138,372.43 EUR²` | `RMSE: €61,409.60`, `4.73%` del ingreso medio):** Penaliza errores grandes al cuadrado, pero expresado solo en `EUR²` no es intuitivo para Finanzas ni detecta desorden estacional ni cambios de distribución.
+  - **Gini (`0.8707`):** Mide la discriminación entre meses valle (febrero) y picos (noviembre–diciembre).
+  - **K2 / R² Score (`0.8712`, D'Agostino $K^2 = 0.3800$, $p = 0.8270$):** Mide el porcentaje de variabilidad explicada y la normalidad de los residuos.
+  - **PSI (`2.2304` en nivel EUR / `1.6721` YoY):** Cuantifica el desplazamiento (*drift*) de volumen entre 2016–2023 y 2024–2025 debido al crecimiento anual sostenido.
+- **Ejecución y pruebas:**
+  ```bash
+  python scripts/train_sales_forecast.py
+  python -m pytest tests/pipelines/test_sales_forecast.py -v
+  ```
+  Documentación ampliada en [`docs/sales-forecasting.md`](./docs/sales-forecasting.md).
+
+---
+
 ## Estructura del repositorio (árbol)
 
 ```text
