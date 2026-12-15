@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any, Coroutine, Iterator, TypeVar
 from unittest.mock import MagicMock
+
+_PREFECT_TEST_HOME = Path(__file__).resolve().parent.parent / ".pytest_cache" / "prefect_home"
+_PREFECT_TEST_HOME.mkdir(parents=True, exist_ok=True)
+os.environ.setdefault("PREFECT_HOME", str(_PREFECT_TEST_HOME))
+os.environ.setdefault("PREFECT_API_DATABASE_CONNECTION_URL", f"sqlite+aiosqlite:///{(_PREFECT_TEST_HOME / 'prefect.db').as_posix()}")
 
 import pytest
 import sniffio

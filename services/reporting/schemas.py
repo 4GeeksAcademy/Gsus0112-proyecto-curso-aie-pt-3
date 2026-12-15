@@ -60,3 +60,14 @@ class PipelineRunMetadataResponse(BaseModel):
     rows_upserted: int = Field(ge=0)
     triggered_by: str
     error_detail: dict[str, Any] | None = None
+
+
+class PipelineRunAcceptedResponse(BaseModel):
+    """Respuesta inmediata `202 Accepted` al encolar una ejecución del pipeline vía Celery."""
+
+    task_id: str
+    status: Literal["pending"] = "pending"
+    pipeline_name: str = "weekly_warehouse_client_performance"
+    target_week_start: str | None = None
+    triggered_by: str
+    message: str

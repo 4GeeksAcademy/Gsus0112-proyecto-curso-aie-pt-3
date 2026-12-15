@@ -24,5 +24,16 @@ services:
   scheduler:
     restart: unless-stopped
 
+  redis:
+    restart: unless-stopped
+
+  worker:
+    volumes: !reset []
+    restart: unless-stopped
+
+  flower:
+    volumes: !reset []
+    restart: unless-stopped
+
 volumes:
   api_data:

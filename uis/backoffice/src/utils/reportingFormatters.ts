@@ -34,6 +34,22 @@ export interface PipelineRunMetadataPayload {
   error_detail: Record<string, unknown> | null;
 }
 
+export interface PipelineRunAcceptedPayload {
+  task_id: string;
+  status: 'pending';
+  pipeline_name: string;
+  target_week_start: string | null;
+  triggered_by: string;
+  message: string;
+}
+
+export interface TaskStatusPayload<TResult = PipelineRunMetadataPayload> {
+  task_id: string;
+  status: 'pending' | 'started' | 'success' | 'failure';
+  result: TResult | null;
+  error: string | null;
+}
+
 export interface BusinessKpiSummary {
   totalInboundUnits: number;
   totalOutboundOrders: number;
@@ -197,10 +213,10 @@ export async function fetchLatestPipelineRun(): Promise<PipelineRunMetadataPaylo
   return (await response.json()) as PipelineRunMetadataPayload;
 }
 
-/** Solicita un recálculo inmediato de la semana seleccionada vía `POST /reporting/pipeline-runs`. */
+/** Solicita un recálculo asíncrono de la semana seleccionada vía `POST /reporting/pipeline-runs` (202 Accepted). */
 export async function triggerWeeklyPipelineRun(
   weekStart?: string,
-): Promise<PipelineRunMetadataPayload> {
+): Promise<PipelineRunAcceptedPayload> {
   const body = weekStart?.trim() ? { week_start: weekStart.trim() } : {};
   const response = await fetchWithAuth('/reporting/pipeline-runs', {
     method: 'POST',
@@ -214,5 +230,38 @@ export async function triggerWeeklyPipelineRun(
         `No se pudo actualizar el reporte semanal (HTTP ${response.status}).`,
     );
   }
-  return (await response.json()) as PipelineRunMetadataPayload;
+  return (await response.json()) as PipelineRunAcceptedPayload;
+}
+
+/** Consulta el estado de una tarea Celery en `GET /tasks/{task_id}`. */
+export async function fetchTaskStatus(
+  taskId: string,
+): Promise<TaskStatusPayload<PipelineRunMetadataPayload>> {
+  const response = await fetchWithAuth(`/tasks/${encodeURIComponent(taskId)}`);
+  if (!response.ok) {
+    const errBody = (await response.json().catch(() => ({}))) as { detail?: string };
+    throw new Error(
+      errBody.detail ?? `No se pudo consultar el estado de la tarea (HTTP ${response.status}).`,
+    );
+  }
+  return (await response.json()) as TaskStatusPayload<PipelineRunMetadataPayload>;
+}
+
+/** Sondea `GET /tasks/{task_id}` hasta completar o fallar en el worker Celery. */
+export async function waitForPipelineTask(
+  taskId: string,
+  options: { intervalMs?: number; maxAttempts?: number } = {},
+): Promise<TaskStatusPayload<PipelineRunMetadataPayload>> {
+  const intervalMs = options.intervalMs ?? 1500;
+  const maxAttempts = options.maxAttempts ?? 40;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const snapshot = await fetchTaskStatus(taskId);
+    if (snapshot.status === 'success' || snapshot.status === 'failure') {
+      return snapshot;
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error(
+    `La tarea ${taskId} sigue en proceso en el worker Celery; puedes verificar su progreso en Flower.`,
+  );
 }

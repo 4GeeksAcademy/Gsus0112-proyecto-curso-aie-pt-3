@@ -271,6 +271,31 @@ Guía rápida de decisión:
 
 ---
 
+---
+
+## Worker de Tareas Asíncronas (Redis + Celery + Flower)
+
+Las operaciones pesadas (`POST /reporting/pipeline-runs` → `202 Accepted` con `task_id`) se encolan en Redis y se ejecutan en un worker de Celery independiente definido en [`services/celery_app.py`](./services/celery_app.py). Tras 3 reintentos con backoff exponencial, los fallos definitivos se persisten en la Dead Letter Queue (`public.dead_letter_tasks` en [`services/dlq.py`](./services/dlq.py)).
+
+- **Levantar Redis, worker Celery y Flower con Docker Compose:**
+  ```bash
+  docker compose up -d --build redis worker flower api
+  ```
+- **Levantar el worker manualmente en entorno local:**
+  ```bash
+  celery -A services.celery_app worker --loglevel=info
+  ```
+- **Monitorear colas en Flower:** abre `http://localhost:5555`
+- **Detener el worker:**
+  ```bash
+  # En Docker Compose:
+  docker compose stop worker flower
+  # En terminal local: pulsa Ctrl+C o envía SIGTERM al proceso Celery
+  ```
+- **Consultar el estado de una tarea:** `GET /tasks/{task_id}` devuelve `pending`, `started`, `success` o `failure`.
+
+---
+
 ## Estructura del repositorio (árbol)
 
 ```text

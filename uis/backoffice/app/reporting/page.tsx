@@ -16,6 +16,7 @@ import {
   formatWarehouseLabel,
   summarizeBusinessKpis,
   triggerWeeklyPipelineRun,
+  waitForPipelineTask,
 } from '@/src/utils/reportingFormatters';
 import type {
   PipelineRunMetadataPayload,
@@ -103,11 +104,23 @@ function ExecutiveReportingDashboard(): ReactElement {
     setActionMessage(null);
     try {
       const targetWeek = appliedWeek ?? report?.week_start;
-      const runSummary = await triggerWeeklyPipelineRun(targetWeek);
+      const accepted = await triggerWeeklyPipelineRun(targetWeek);
       setActionMessage(
-        `Reporte recalculado correctamente para la semana ${runSummary.target_week_start} (${runSummary.rows_upserted} cuentas actualizadas).`,
+        `Tarea ${accepted.task_id} encolada en Redis — procesando en worker Celery...`,
       );
-      await loadDashboardData(runSummary.target_week_start);
+      const taskOutcome = await waitForPipelineTask(accepted.task_id);
+      if (taskOutcome.status === 'failure') {
+        throw new Error(
+          taskOutcome.error ?? 'La tarea del pipeline falló durante su ejecución en segundo plano.',
+        );
+      }
+      const runSummary = taskOutcome.result;
+      const summaryWeek = runSummary?.target_week_start ?? accepted.target_week_start ?? targetWeek;
+      const updatedCount = runSummary?.rows_upserted ?? 0;
+      setActionMessage(
+        `Reporte recalculado correctamente${summaryWeek ? ` para la semana ${summaryWeek}` : ''} (${updatedCount} cuentas actualizadas).`,
+      );
+      await loadDashboardData(summaryWeek);
     } catch (err: unknown) {
       setError(
         err instanceof Error

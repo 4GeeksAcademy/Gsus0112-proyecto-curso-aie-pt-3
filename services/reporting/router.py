@@ -14,17 +14,19 @@ from __future__ import annotations
 from datetime import date
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from kombu.exceptions import OperationalError as KombuOperationalError
+from redis.exceptions import RedisError
 
 from data.pipelines.pipeline import (
-    PipelineWindowLockedError,
     get_latest_pipeline_run,
     get_weekly_warehouse_client_performance,
-    run_weekly_warehouse_client_performance_flow,
 )
 from services.api.models import RoleEnum, UserDB
 from services.api.security import get_current_user
+from services.celery_app import run_weekly_performance_pipeline_task
 
 from .schemas import (
+    PipelineRunAcceptedResponse,
     PipelineRunMetadataResponse,
     PipelineRunTriggerRequest,
     WeeklyWarehouseClientPerformanceResponse,
@@ -76,16 +78,16 @@ def read_latest_pipeline_run(
 
 @router.post(
     "/pipeline-runs",
-    response_model=PipelineRunMetadataResponse,
-    status_code=status.HTTP_201_CREATED,
+    response_model=PipelineRunAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 def trigger_manual_pipeline_run(
     payload: PipelineRunTriggerRequest = Body(
         default_factory=PipelineRunTriggerRequest
     ),
     current_user: UserDB = Depends(get_current_user),
-) -> PipelineRunMetadataResponse:
-    """Dispara manualmente el `@flow` de desempeño semanal (restringido a roles `admin` o `manager`)."""
+) -> PipelineRunAcceptedResponse:
+    """Encola asíncronamente en Celery el cálculo semanal de KPIs (restringido a `admin` o `manager`)."""
     if current_user.role not in (RoleEnum.admin, RoleEnum.manager):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -93,16 +95,22 @@ def trigger_manual_pipeline_run(
         )
 
     triggered_by = f"manual_api:{_resolve_actor_identifier(current_user)}"
+    week_iso = payload.week_start.isoformat() if payload.week_start else None
     try:
-        summary = run_weekly_warehouse_client_performance_flow(
-            week_start=payload.week_start,
+        async_result = run_weekly_performance_pipeline_task.delay(
+            week_start_iso=week_iso,
             triggered_by=triggered_by,
-            raise_on_locked=True,
         )
-    except PipelineWindowLockedError as exc:
+    except (KombuOperationalError, RedisError, OSError) as exc:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=str(exc),
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"No se pudo encolar la tarea en el broker Redis: {exc}",
         ) from exc
 
-    return PipelineRunMetadataResponse(**summary)
+    return PipelineRunAcceptedResponse(
+        task_id=str(async_result.id),
+        status="pending",
+        target_week_start=week_iso,
+        triggered_by=triggered_by,
+        message="Corrida del pipeline semanal encolada para procesamiento asíncrono.",
+    )

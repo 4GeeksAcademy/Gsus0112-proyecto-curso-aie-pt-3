@@ -1,5 +1,6 @@
 import {
   fetchLatestPipelineRun,
+  fetchTaskStatus,
   fetchWeeklyPerformance,
   formatClientLabel,
   formatDiscrepancyPercentage,
@@ -87,18 +88,36 @@ describe('Utilidades del Dashboard de Desempeño Semanal (src/utils/reportingFor
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            run_id: 'run-123',
+            task_id: 'celery-task-123',
+            status: 'pending',
             pipeline_name: 'weekly_warehouse_client_performance',
             target_week_start: '2026-11-30',
-            status: 'COMPLETED',
-            current_phase: 'completed',
-            records_extracted: 5,
-            records_deduplicated: 0,
-            rows_upserted: 3,
             triggered_by: 'manual_api:1',
-            error_detail: null,
+            message: 'Encolada',
           }),
-          { status: 201 },
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            task_id: 'celery-task-123',
+            status: 'success',
+            result: {
+              run_id: 'run-123',
+              pipeline_name: 'weekly_warehouse_client_performance',
+              target_week_start: '2026-11-30',
+              status: 'COMPLETED',
+              current_phase: 'completed',
+              records_extracted: 5,
+              records_deduplicated: 0,
+              rows_upserted: 3,
+              triggered_by: 'manual_api:1',
+              error_detail: null,
+            },
+            error: null,
+          }),
+          { status: 200 },
         ),
       );
 
@@ -114,7 +133,13 @@ describe('Utilidades del Dashboard de Desempeño Semanal (src/utils/reportingFor
     expect(latest).toBeNull();
 
     const triggered = await triggerWeeklyPipelineRun('2026-11-30');
-    expect(triggered.status).toBe('COMPLETED');
+    expect(triggered.status).toBe('pending');
+    expect(triggered.task_id).toBe('celery-task-123');
     expect(mockFetch.mock.calls[2]?.[0]).toContain('/reporting/pipeline-runs');
+
+    const polled = await fetchTaskStatus('celery-task-123');
+    expect(polled.status).toBe('success');
+    expect(polled.result?.rows_upserted).toBe(3);
+    expect(mockFetch.mock.calls[3]?.[0]).toContain('/tasks/celery-task-123');
   });
 });

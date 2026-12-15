@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 import uuid
 
@@ -37,6 +37,7 @@ from data.process.warehouse_client_kpis import (
     transform_events_to_weekly_kpis,
 )
 from services.api.main import app
+from services.celery_app import run_weekly_performance_pipeline_task
 from tests.conftest import run_async
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -401,14 +402,34 @@ def test_end_to_end_prefect_flow_idempotency_cache_optional_failure_and_reportin
     )
     assert forbidden_status == 403
 
-    # 3. Admin dispara corrida manual vía POST /reporting/pipeline-runs -> 201 Created
-    post_status, run_1 = _asgi_json(
-        "POST",
-        "/reporting/pipeline-runs",
-        json_body={"week_start": "2026-11-30"},
-        headers=admin_headers,
+    # 3. Admin dispara corrida manual vía POST /reporting/pipeline-runs -> 202 Accepted + task_id
+    mock_delay_result = MagicMock(id="celery-task-run-1")
+    with patch.object(
+        run_weekly_performance_pipeline_task,
+        "delay",
+        return_value=mock_delay_result,
+    ) as delay_spy:
+        post_status, accepted_body = _asgi_json(
+            "POST",
+            "/reporting/pipeline-runs",
+            json_body={"week_start": "2026-11-30"},
+            headers=admin_headers,
+        )
+    assert post_status == 202
+    assert accepted_body["task_id"] == "celery-task-run-1"
+    assert accepted_body["status"] == "pending"
+    delay_spy.assert_called_once_with(
+        week_start_iso="2026-11-30",
+        triggered_by=accepted_body["triggered_by"],
     )
-    assert post_status == 201
+
+    run_1 = run_weekly_performance_pipeline_task.apply(
+        kwargs={
+            "week_start_iso": "2026-11-30",
+            "triggered_by": accepted_body["triggered_by"],
+        },
+        throw=True,
+    ).get()
     assert run_1["status"] == "COMPLETED"
     assert run_1["records_extracted"] == 3
     assert run_1["rows_upserted"] == 1

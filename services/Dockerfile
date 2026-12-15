@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Imagen del servicio FastAPI de TrackFlow (/services).
 # Contexto de build: ./services. El paquete compartido ./packages se inyecta
 # como contexto adicional "packages" desde docker-compose.yml.
@@ -21,6 +20,7 @@ RUN uv pip install --system --no-cache -r /tmp/requirements.txt
 # para que funcionen los imports "services.api..." y "packages.shared...".
 COPY . /app/services
 COPY --from=packages . /app/packages
+COPY --from=data . /app/data
 
 EXPOSE 8000
 
