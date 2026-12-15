@@ -300,6 +300,15 @@ La base de conocimiento comercial de TrackFlow indexa los 4 documentos oficiales
 
 ---
 
+## Agente de Soporte con LangGraph (Parte 1 de 2)
+
+Migra el pipeline RAG hacia un grafo compilado de LangGraph con estado mínimo, checkpointing (`MemorySaver`) y traces consultables:
+- **Grafo y Estado ([`services/agent/`](./services/agent/)):** [`state.py`](./services/agent/state.py) y [`graph.py`](./services/agent/graph.py) con nodos de responsabilidad única (`receive_question`, `retrieve_context`, `generate_answer`, `no_context_fallback`, `invalid_question`) y aristas condicionales.
+- **Endpoints FastAPI:** `POST /agent/query` y `GET /agent/traces/{thread_id}` ([`services/agent/router.py`](./services/agent/router.py)).
+- **Evals del agente:** `python -m pytest tests/pipelines/test_agent_evals.py -v`.
+
+---
+
 ## Estructura del repositorio (árbol)
 
 ```text

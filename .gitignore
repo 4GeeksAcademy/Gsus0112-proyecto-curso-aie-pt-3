@@ -25,3 +25,4 @@ data/eval/*.json
 data/eval/*.json
 !data/eval/test-queries.jsonl
 data/eval/*.log
+data/eval/agent_traces/
