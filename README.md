@@ -66,6 +66,15 @@ TrackFlow's commercial knowledge base indexes the 4 official domain documents in
 
 ---
 
+## Support Agent on LangGraph (Part 1 of 2)
+
+Migrates the RAG flow into a compiled, stateful LangGraph workflow with checkpointing and consultable traces:
+- **Graph & Minimal State (`services/agent/`):** [`state.py`](./services/agent/state.py) (`AgentState` without multi-turn chat history), [`graph.py`](./services/agent/graph.py) (`receive_question` → conditional `retrieve_context` / `invalid_question` → conditional `generate_answer` / `no_context_fallback`, reusing `data/pipelines/rag.py` with `MemorySaver` checkpointing).
+- **Endpoints:** `POST /agent/query` and `GET /agent/traces/{thread_id}` ([`services/agent/router.py`](./services/agent/router.py)).
+- **Evals:** `python -m pytest tests/pipelines/test_agent_evals.py -v`.
+
+---
+
 ## How to think about this monorepo
 
 You are building **one company** across many milestones and projects. Each top-level folder has a **single responsibility** — like a real engineering team repo.
