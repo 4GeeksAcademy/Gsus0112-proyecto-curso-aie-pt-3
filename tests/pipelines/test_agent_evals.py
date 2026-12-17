@@ -208,7 +208,11 @@ def test_structural_compile_validation_minimal_state_and_http_endpoint(
     assert set(AgentState.__annotations__.keys()) == {
         "question",
         "is_valid_question",
+        "route_plan",
         "retrieved_context",
+        "incident_result",
+        "inventory_result",
+        "sources_used",
         "answer",
         "error",
         "trace",
