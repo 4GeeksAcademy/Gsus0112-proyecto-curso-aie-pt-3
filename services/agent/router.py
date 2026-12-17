@@ -53,6 +53,7 @@ def query_support_agent(payload: AgentQueryRequest) -> AgentQueryResponse:
         thread_id=outcome["thread_id"],
         answer=outcome["answer"],
         error=outcome.get("error"),
+        sources_used=outcome.get("sources_used", []),
         checkpoints_count=outcome["checkpoints_count"],
         trace=outcome["trace"],
     )
@@ -76,6 +77,7 @@ def read_agent_trace(thread_id: str) -> AgentTraceResponse:
         question=record["question"],
         answer=record["answer"],
         error=record.get("error"),
+        sources_used=record.get("sources_used", []),
         checkpoints_count=record["checkpoints_count"],
         trace=record["trace"],
     )

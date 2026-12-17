@@ -35,11 +35,12 @@ class AgentQueryRequest(BaseModel):
 
 
 class AgentQueryResponse(BaseModel):
-    """Respuesta del agente con la respuesta final, `thread_id`, checkpoints y trace completo."""
+    """Respuesta del agente con la respuesta final, `thread_id`, fuentes, checkpoints y trace completo."""
 
     thread_id: str
     answer: str
     error: str | None = None
+    sources_used: list[str] = Field(default_factory=list)
     checkpoints_count: int = Field(ge=1)
     trace: list[AgentTraceStepSchema]
 
@@ -51,5 +52,6 @@ class AgentTraceResponse(BaseModel):
     question: str
     answer: str
     error: str | None = None
+    sources_used: list[str] = Field(default_factory=list)
     checkpoints_count: int = Field(ge=1)
     trace: list[AgentTraceStepSchema]

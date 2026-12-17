@@ -39,7 +39,11 @@ class AgentState(TypedDict, total=False):
 
     question: str
     is_valid_question: bool
+    route_plan: list[str]
     retrieved_context: list[dict[str, Any]]
+    incident_result: dict[str, Any] | None
+    inventory_result: dict[str, Any] | None
+    sources_used: Annotated[list[str], operator.add]
     answer: str
     error: str | None
     trace: Annotated[list[AgentTraceStep], operator.add]
