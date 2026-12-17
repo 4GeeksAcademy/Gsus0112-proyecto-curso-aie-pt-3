@@ -40,6 +40,11 @@ from langgraph.graph import END, START, StateGraph
 import data.pipelines.rag as rag_pipeline
 from data.pipelines.rag import NO_CONTEXT_ANSWER
 
+from .mcp_client import (
+    MCP_CLIENT_TIMEOUT_SECONDS,
+    invoke_mcp_incident_tool,
+    invoke_mcp_inventory_tool,
+)
 from .state import (
     AGENT_TRACES_DIR,
     AgentState,
@@ -47,11 +52,8 @@ from .state import (
     save_agent_trace,
 )
 from .tools import (
-    TOOL_TIMEOUT_SECONDS,
     IncidentLookupInput,
     InventoryLookupInput,
-    lookup_incident_tickets,
-    lookup_inventory_stock,
 )
 
 logger = logging.getLogger("trackflow.agent")
@@ -178,13 +180,21 @@ def extract_incident_input(question: str) -> IncidentLookupInput:
 
 
 def extract_inventory_input(question: str) -> InventoryLookupInput:
-    """Extrae almacén (`LA`/`ZGZ`) y criterio de producto/SKU desde la pregunta."""
+    """Extrae almacén (`LA`/`ZGZ`), operación y criterio de producto/SKU desde la pregunta."""
     lowered = question.lower()
     warehouse_val: Literal["LA", "ZGZ"] | None = None
     if re.search(r"\b(zaragoza|zgz)\b", lowered):
         warehouse_val = "ZGZ"
     elif re.search(r"\b(los\s+[aá]ngeles|\bla\b)\b", lowered):
         warehouse_val = "LA"
+
+    operation_val: Literal["read", "create", "update", "delete", "write"] = "read"
+    if re.search(r"\b(actualiza|modifica|cambia|edita|incrementa|reduce)\b", lowered):
+        operation_val = "update"
+    elif re.search(r"\b(crea|agrega|añade|inserta|registra)\b", lowered):
+        operation_val = "create"
+    elif re.search(r"\b(elimina|borra|suprime|descuenta)\b", lowered):
+        operation_val = "delete"
 
     product_query: str | None = None
     sku_match = _SKU_CODE_RE.search(question)
@@ -204,6 +214,7 @@ def extract_inventory_input(question: str) -> InventoryLookupInput:
     return InventoryLookupInput(
         product_query=product_query,
         warehouse=warehouse_val,
+        operation=operation_val,
     )
 
 
@@ -253,9 +264,15 @@ def _format_tool_answer(state: AgentState) -> str:
     return "\n\n".join(sections)
 
 
-def _get_runtime_http_options(config: RunnableConfig | None) -> tuple[Any | None, str | None]:
+def _get_runtime_mcp_options(
+    config: Optional[RunnableConfig],
+) -> tuple[str | None, str | None, Any | None]:
     cfg = (config or {}).get("configurable", {})
-    return cfg.get("http_client"), cfg.get("api_base_url")
+    return (
+        cfg.get("mcp_url"),
+        cfg.get("mcp_access_token"),
+        cfg.get("mcp_httpx_client_factory"),
+    )
 
 
 def receive_question_node(state: AgentState) -> dict[str, Any]:
@@ -291,23 +308,56 @@ def receive_question_node(state: AgentState) -> dict[str, Any]:
     }
 
 
+def _select_incident_mcp_call(question: str) -> tuple[str, dict[str, Any]]:
+    """Determina si la consulta lee tickets (`query_incident_tickets`) o transiciona estado (`PATCH /status`)."""
+    lowered = question.lower()
+    params = extract_incident_input(question)
+    wants_status_update = bool(
+        params.ticket_id is not None
+        and re.search(
+            r"\b(cambia|actualiza|pasa|marca|mueve|transiciona|pon)\b",
+            lowered,
+        )
+    )
+    if wants_status_update:
+        target_status: str | None = None
+        if re.search(r"\b(en\s+progreso|in_progress)\b", lowered):
+            target_status = "in_progress"
+        elif re.search(r"\b(resuelt[oa]|cerrad[oa]|resolved)\b", lowered):
+            target_status = "resolved"
+        elif re.search(r"\b(descartad[oa]|discarded)\b", lowered):
+            target_status = "discarded"
+        elif re.search(r"\b(abiert[oa]|open)\b", lowered):
+            target_status = "open"
+        if target_status is not None:
+            return "update_incident_ticket_status", {
+                "ticket_id": params.ticket_id,
+                "status": target_status,
+            }
+
+    return "query_incident_tickets", params.model_dump(exclude_none=True)
+
+
 def lookup_incident_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict[str, Any]:
-    """Nodo tool (solo lectura): consulta en vivo `/api/incidents` o `/api/incidents/{id}`."""
+    """Nodo cliente MCP (`langchain-mcp-adapters`): consume el servidor MCP OAuth de incidencias."""
     t0 = time.perf_counter()
-    params = extract_incident_input(state["question"])
-    http_client, api_base_url = _get_runtime_http_options(config)
-    outcome = lookup_incident_tickets(
-        params,
-        timeout_seconds=TOOL_TIMEOUT_SECONDS,
-        http_client=http_client,
-        base_url=api_base_url,
+    mcp_tool_name, args = _select_incident_mcp_call(state["question"])
+    mcp_url, mcp_token, mcp_factory = _get_runtime_mcp_options(config)
+    outcome = invoke_mcp_incident_tool(
+        tool_name=mcp_tool_name,
+        arguments=args,
+        mcp_url=mcp_url,
+        access_token=mcp_token,
+        httpx_client_factory=mcp_factory,
+        timeout_seconds=MCP_CLIENT_TIMEOUT_SECONDS,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
+    tickets = outcome.get("tickets") or []
 
     summary = (
-        f"Tool incident_api devolvió {len(outcome.tickets)} ticket(s)"
-        if outcome.found
-        else f"Tool incident_api sin datos ({outcome.error_kind}): {outcome.error}"
+        f"Cliente MCP (`{mcp_tool_name}`) devolvió {len(tickets)} ticket(s)"
+        if outcome.get("found")
+        else f"Cliente MCP (`{mcp_tool_name}`) sin datos ({outcome.get('error_kind')}): {outcome.get('error')}"
     )
     step = make_trace_step(
         existing_trace=state.get("trace"),
@@ -315,19 +365,21 @@ def lookup_incident_node(state: AgentState, config: Optional[RunnableConfig] = N
         duration_ms=duration_ms,
         summary=summary,
         output_preview={
-            "source": "incident_api",
-            "timeout_seconds": TOOL_TIMEOUT_SECONDS,
-            "params": params.model_dump(exclude_none=True),
-            "found": outcome.found,
-            "tickets_count": len(outcome.tickets),
-            "ticket_ids": [t.id for t in outcome.tickets],
-            "error_kind": outcome.error_kind,
-            "error": outcome.error,
+            "source": "mcp_incidents",
+            "via": "langchain_mcp_adapters",
+            "mcp_tool": mcp_tool_name,
+            "timeout_seconds": MCP_CLIENT_TIMEOUT_SECONDS,
+            "params": args,
+            "found": bool(outcome.get("found")),
+            "tickets_count": len(tickets),
+            "ticket_ids": [t["id"] for t in tickets],
+            "error_kind": outcome.get("error_kind"),
+            "error": outcome.get("error"),
         },
     )
     return {
-        "incident_result": outcome.model_dump(),
-        "sources_used": ["incident_api"],
+        "incident_result": outcome,
+        "sources_used": ["mcp_incidents"],
         "trace": [step],
     }
 
@@ -335,22 +387,25 @@ def lookup_incident_node(state: AgentState, config: Optional[RunnableConfig] = N
 def lookup_inventory_node(
     state: AgentState, config: Optional[RunnableConfig] = None
 ) -> dict[str, Any]:
-    """Nodo tool (solo lectura): consulta en vivo `GET /inventory/products`."""
+    """Nodo cliente MCP (`langchain-mcp-adapters`): consulta stock real en modo solo lectura."""
     t0 = time.perf_counter()
     params = extract_inventory_input(state["question"])
-    http_client, api_base_url = _get_runtime_http_options(config)
-    outcome = lookup_inventory_stock(
-        params,
-        timeout_seconds=TOOL_TIMEOUT_SECONDS,
-        http_client=http_client,
-        base_url=api_base_url,
+    args = params.model_dump(exclude_none=True)
+    mcp_url, mcp_token, mcp_factory = _get_runtime_mcp_options(config)
+    outcome = invoke_mcp_inventory_tool(
+        arguments=args,
+        mcp_url=mcp_url,
+        access_token=mcp_token,
+        httpx_client_factory=mcp_factory,
+        timeout_seconds=MCP_CLIENT_TIMEOUT_SECONDS,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
+    products = outcome.get("products") or []
 
     summary = (
-        f"Tool inventory_api devolvió {len(outcome.products)} producto(s)"
-        if outcome.found
-        else f"Tool inventory_api sin datos ({outcome.error_kind}): {outcome.error}"
+        f"Cliente MCP (`query_inventory_products`) devolvió {len(products)} producto(s)"
+        if outcome.get("found")
+        else f"Cliente MCP (`query_inventory_products`) sin datos ({outcome.get('error_kind')}): {outcome.get('error')}"
     )
     step = make_trace_step(
         existing_trace=state.get("trace"),
@@ -358,19 +413,21 @@ def lookup_inventory_node(
         duration_ms=duration_ms,
         summary=summary,
         output_preview={
-            "source": "inventory_api",
-            "timeout_seconds": TOOL_TIMEOUT_SECONDS,
-            "params": params.model_dump(exclude_none=True),
-            "found": outcome.found,
-            "products_count": len(outcome.products),
-            "skus": [p.sku for p in outcome.products[:10]],
-            "error_kind": outcome.error_kind,
-            "error": outcome.error,
+            "source": "mcp_inventory",
+            "via": "langchain_mcp_adapters",
+            "mcp_tool": "query_inventory_products",
+            "timeout_seconds": MCP_CLIENT_TIMEOUT_SECONDS,
+            "params": args,
+            "found": bool(outcome.get("found")),
+            "products_count": len(products),
+            "skus": [p["sku"] for p in products[:10]],
+            "error_kind": outcome.get("error_kind"),
+            "error": outcome.get("error"),
         },
     )
     return {
-        "inventory_result": outcome.model_dump(),
-        "sources_used": ["inventory_api"],
+        "inventory_result": outcome,
+        "sources_used": ["mcp_inventory"],
         "trace": [step],
     }
 
@@ -671,17 +728,20 @@ def run_support_agent(
     thread_id: str | None = None,
     compiled_graph: Any | None = None,
     persist_trace: bool = True,
-    http_client: Any | None = None,
-    api_base_url: str | None = None,
+    mcp_url: str | None = None,
+    mcp_access_token: str | None = None,
+    mcp_httpx_client_factory: Any | None = None,
 ) -> dict[str, Any]:
     """Ejecuta el grafo compilado, inspecciona checkpoints y guarda el trace consultable."""
     graph = compiled_graph if compiled_graph is not None else compiled_support_agent
     active_thread_id = (thread_id or "").strip() or f"trace-{uuid.uuid4()}"
     configurable: dict[str, Any] = {"thread_id": active_thread_id}
-    if http_client is not None:
-        configurable["http_client"] = http_client
-    if api_base_url is not None:
-        configurable["api_base_url"] = api_base_url
+    if mcp_url is not None:
+        configurable["mcp_url"] = mcp_url
+    if mcp_access_token is not None:
+        configurable["mcp_access_token"] = mcp_access_token
+    if mcp_httpx_client_factory is not None:
+        configurable["mcp_httpx_client_factory"] = mcp_httpx_client_factory
     config = {"configurable": configurable}
 
     final_state = graph.invoke(

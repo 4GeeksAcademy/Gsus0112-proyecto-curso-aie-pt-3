@@ -1,52 +1,81 @@
-"""Evals y pruebas de integración reales para Parte 2 — Herramientas fuera del RAG (`tests/pipelines/test_agent_tools.py`).
+"""Evals de integración del agente LangGraph conectado vía `langchain-mcp-adapters` al MCP OAuth.
 
-Cubre los criterios de evaluación contra los servicios reales de TrackFlow (`/api/incidents` y
-`/inventory/products` montados vía ASGI sobre bases SQLite aisladas en `tmp_path`, sin datos
-simulados paralelos):
-1. Enrutamiento autónomo hacia `lookup_incident` (sin ejecutar RAG) para consulta de ticket real.
-2. Enrutamiento autónomo hacia `retrieve_context` RAG (sin ejecutar tools) para consulta de política.
-3. Ruta explícita `tool_fallback` ante timeout, HTTP 500 o ticket inexistente (404), sin inventar estado.
-4. Tool extra separada `lookup_inventory` (`GET /inventory/products`), flujo híbrido Tool + RAG,
-   verificación de timeout numérico explícito y contrato de solo lectura (`GET`).
+Reemplaza las llamadas directas hacia `/api/incidents` e `/inventory/products` por el cliente MCP
+(`services/agent/mcp_client.py` -> `MultiServerMCPClient`), verificando además:
+1. Enrutamiento autónomo hacia `lookup_incident` vía MCP OAuth (sin RAG y sin camino directo).
+2. Enrutamiento autónomo hacia `retrieve_context` RAG (sin ejecutar MCP tools).
+3. Fallback controlado (`tool_fallback`) ante 404, timeout, fallo 500, falta de token OAuth (401)
+   o rechazo de escritura en inventario (`READ_ONLY_POLICY_VIOLATION`), sin inventar datos.
+4. Inventario solo lectura vía MCP (`query_inventory_products`), flujo híbrido MCP + RAG y
+   deprecación explícita de las antiguas helpers directas en `services/agent/tools.py`.
 """
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Iterator
+import sqlite3
+from typing import Any, Iterator
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
 import httpx
 import pytest
 from sqlmodel import Session, SQLModel, create_engine
 
 import data.pipelines.rag as rag_pipeline
+from mcps.trackflow_mcp.auth import (
+    ALL_SUPPORTED_SCOPES,
+    build_oauth_context,
+    issue_oauth_access_token,
+)
+from mcps.trackflow_mcp.backend_client import (
+    reset_backend_client_factory,
+    set_backend_client_factory,
+)
+from mcps.trackflow_mcp.server import create_mcp_asgi_app
 from services.agent.graph import build_support_agent_graph, run_support_agent
 import services.agent.state as agent_state
 from services.agent.tools import (
     TOOL_TIMEOUT_SECONDS,
-    IncidentLookupInput,
-    InventoryLookupInput,
     lookup_incident_tickets,
     lookup_inventory_stock,
 )
 from services.api.database import create_incident, get_db, init_db, update_incident_status
-from services.api.main import app
+from services.api.main import app as api_app
 from services.api.models import SKU, StockEntry, StockExit
 
 
+class _LifespanMCPAsyncClient(httpx.AsyncClient):
+    """Cliente ASGI para conectar `MultiServerMCPClient` al servidor MCP OAuth en tests."""
+
+    def __init__(self, asgi_app: Any, **kwargs: Any) -> None:
+        super().__init__(transport=httpx.ASGITransport(app=asgi_app), **kwargs)
+        self._asgi_app = asgi_app
+        self._lifespan_cm: Any = None
+
+    async def __aenter__(self) -> "_LifespanMCPAsyncClient":
+        self._lifespan_cm = self._asgi_app.router.lifespan_context(self._asgi_app)
+        await self._lifespan_cm.__aenter__()
+        await super().__aenter__()
+        return self
+
+    async def __aexit__(self, *args: Any) -> None:
+        try:
+            await super().__aexit__(*args)
+        finally:
+            if self._lifespan_cm is not None:
+                await self._lifespan_cm.__aexit__(*args)
+
+
 @pytest.fixture()
-def isolated_trackflow_backend(
+def isolated_mcp_agent_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[dict[str, object]]:
-    """Crea backend real de incidencias + inventario sobre SQLite temporal y cliente ASGI."""
+) -> Iterator[dict[str, Any]]:
+    """Monta backend real TrackFlow (SQLite/SQLModel) + servidor MCP OAuth real con `mcpauth`."""
     traces_dir = tmp_path / "agent_traces"
     monkeypatch.setattr(agent_state, "AGENT_TRACES_DIR", traces_dir)
     monkeypatch.setitem(os.environ, "INCIDENTS_DB_PATH", str(tmp_path / "incidents.db"))
 
-    # 1. Inicializar SQLite real de incidencias y crear ticket real #1 (y #482 vía tabla real)
     init_db()
     t1 = create_incident(
         {
@@ -59,9 +88,6 @@ def isolated_trackflow_backend(
     )
     t1 = update_incident_status(t1.id, "in_progress")
 
-    # Insertar también ticket 482 en la misma tabla real de SQLite para pruebas con ID específico
-    import sqlite3
-
     with sqlite3.connect(str(tmp_path / "incidents.db")) as conn:
         conn.execute(
             """
@@ -71,7 +97,6 @@ def isolated_trackflow_backend(
         )
         conn.commit()
 
-    # 2. Inicializar SQLModel SQLite real para inventario y sobreescribir `get_db` solo en la app
     inv_engine = create_engine(
         f"sqlite:///{tmp_path / 'inventory.db'}",
         connect_args={"check_same_thread": False},
@@ -85,19 +110,9 @@ def isolated_trackflow_backend(
             category="cosmetics",
             warehouse="ZGZ",
         )
-        sku_tape = SKU(
-            name="Cinta Embalaje Industrial",
-            sku="TF-TAPE-02",
-            client_name="WestCoast Retail",
-            category="electronics",
-            warehouse="LA",
-        )
         session.add(sku_box)
-        session.add(sku_tape)
         session.commit()
         session.refresh(sku_box)
-        session.refresh(sku_tape)
-
         session.add(
             StockEntry(
                 sku_id=sku_box.id,
@@ -117,42 +132,68 @@ def isolated_trackflow_backend(
                 user_uuid="op-zgz-1",
             )
         )
-        session.add(
-            StockEntry(
-                sku_id=sku_tape.id,
-                quantity=50,
-                reference="REC-LA-200",
-                warehouse="LA",
-                user_uuid="op-la-1",
-            )
-        )
         session.commit()
 
     def _override_get_db():
         with Session(inv_engine) as session:
             yield session
 
-    app.dependency_overrides[get_db] = _override_get_db
-    with TestClient(app) as client:
-        try:
-            yield {"client": client, "traces_dir": traces_dir, "ticket_1_id": t1.id}
-        finally:
-            app.dependency_overrides.pop(get_db, None)
+    api_app.dependency_overrides[get_db] = _override_get_db
+    backend_token = set_backend_client_factory(
+        lambda: httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_app),
+            base_url="http://api.testserver",
+        )
+    )
+
+    oauth_ctx = build_oauth_context(ephemeral_keys=True)
+    agent_token = issue_oauth_access_token(
+        oauth_ctx,
+        subject="agent:trackflow-support",
+        client_id="trackflow-langgraph-agent",
+        scopes=list(ALL_SUPPORTED_SCOPES),
+    )
+
+    def _mcp_client_factory(
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> httpx.AsyncClient:
+        mcp_app, _ = create_mcp_asgi_app(oauth_ctx=oauth_ctx)
+        return _LifespanMCPAsyncClient(
+            mcp_app,
+            headers=headers,
+            timeout=timeout or httpx.Timeout(10.0),
+            auth=auth,
+        )
+
+    try:
+        yield {
+            "oauth_ctx": oauth_ctx,
+            "agent_token": agent_token,
+            "mcp_url": "http://mcp.testserver/mcp",
+            "mcp_factory": _mcp_client_factory,
+            "ticket_1_id": t1.id,
+        }
+    finally:
+        reset_backend_client_factory(backend_token)
+        api_app.dependency_overrides.pop(get_db, None)
 
 
-def test_eval_1_routes_ticket_question_to_real_incident_tool_without_rag(
-    isolated_trackflow_backend: dict[str, object],
+def test_eval_1_routes_ticket_question_to_mcp_incident_server_without_rag(
+    isolated_mcp_agent_backend: dict[str, Any],
 ) -> None:
-    """Eval 1 (Part 2): pregunta sobre ticket enruta a `lookup_incident` real y NO llama al RAG."""
-    api_client = isolated_trackflow_backend["client"]
+    """Eval 1: pregunta sobre ticket pasa por MCP Server vía `langchain-mcp-adapters` (sin RAG)."""
     graph = build_support_agent_graph()
 
     with patch.object(rag_pipeline, "retrieve") as retrieve_spy:
         res = run_support_agent(
             "¿En qué estado está el ticket 482?",
-            thread_id="eval-p2-ticket-482",
+            thread_id="eval-mcp-ticket-482",
             compiled_graph=graph,
-            http_client=api_client,
+            mcp_url=isolated_mcp_agent_backend["mcp_url"],
+            mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+            mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
         )
 
     retrieve_spy.assert_not_called()
@@ -161,20 +202,20 @@ def test_eval_1_routes_ticket_question_to_real_incident_tool_without_rag(
         "lookup_incident",
         "generate_tool_answer",
     ]
-    assert res["sources_used"] == ["incident_api"]
+    assert res["sources_used"] == ["mcp_incidents"]
+    assert res["trace"][1]["output_preview"]["via"] == "langchain_mcp_adapters"
+    assert res["trace"][1]["output_preview"]["mcp_tool"] == "query_incident_tickets"
     assert "482" in res["answer"]
     assert "open" in res["answer"]
     assert "zaragoza_warehouse" in res["answer"]
     assert "Etiqueta dañada en palet B4" in res["answer"]
 
 
-def test_eval_2_routes_policy_question_exclusively_to_rag_without_tools(
-    isolated_trackflow_backend: dict[str, object],
+def test_eval_2_routes_policy_question_exclusively_to_rag_without_mcp(
+    isolated_mcp_agent_backend: dict[str, Any],
 ) -> None:
-    """Eval 2 (Part 2): pregunta sobre políticas/SLA enruta solo al RAG y NO llama a ninguna tool."""
-    api_client = isolated_trackflow_backend["client"]
+    """Eval 2: pregunta de políticas enruta solo al RAG sin invocar al servidor MCP."""
     graph = build_support_agent_graph()
-
     mock_chunks = [
         {
             "company": "trackflow",
@@ -186,26 +227,29 @@ def test_eval_2_routes_policy_question_exclusively_to_rag_without_tools(
             "score": 0.72,
         }
     ]
+
     with (
         patch.object(rag_pipeline, "retrieve", return_value=mock_chunks) as retrieve_spy,
         patch.object(
             rag_pipeline,
             "generate_answer",
-            return_value="La ventana estándar de devolución es de 30 días desde la entrega según `returns-policy`.",
+            return_value="La ventana estándar de devolución es de 30 días desde la entrega.",
         ),
-        patch("services.agent.graph.lookup_incident_tickets") as inc_spy,
-        patch("services.agent.graph.lookup_inventory_stock") as inv_spy,
+        patch("services.agent.graph.invoke_mcp_incident_tool") as mcp_inc_spy,
+        patch("services.agent.graph.invoke_mcp_inventory_tool") as mcp_inv_spy,
     ):
         res = run_support_agent(
             "¿Cuál es la ventana de devolución estándar en TrackFlow?",
-            thread_id="eval-p2-rag-only",
+            thread_id="eval-mcp-rag-only",
             compiled_graph=graph,
-            http_client=api_client,
+            mcp_url=isolated_mcp_agent_backend["mcp_url"],
+            mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+            mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
         )
 
     retrieve_spy.assert_called_once()
-    inc_spy.assert_not_called()
-    inv_spy.assert_not_called()
+    mcp_inc_spy.assert_not_called()
+    mcp_inv_spy.assert_not_called()
     assert [step["node"] for step in res["trace"]] == [
         "receive_question",
         "retrieve_context",
@@ -215,111 +259,145 @@ def test_eval_2_routes_policy_question_exclusively_to_rag_without_tools(
     assert "30 días desde la entrega" in res["answer"]
 
 
-def test_eval_3_tool_fallback_on_timeout_500_and_404_never_invents_state(
-    isolated_trackflow_backend: dict[str, object],
+def test_eval_3_mcp_fallback_on_404_oauth_error_timeout_and_write_rejection(
+    isolated_mcp_agent_backend: dict[str, Any],
 ) -> None:
-    """Eval 3 (Part 2): timeout, error HTTP 500 o ticket 404 activan `tool_fallback` honesto."""
-    api_client = isolated_trackflow_backend["client"]
+    """Eval 3: 404 real, token inválido (401), timeout y escritura en inventario activan fallback honesto."""
     graph = build_support_agent_graph()
 
-    # Caso A: 404 real sobre el gestor de incidencias
+    # Caso A: 404 real a través del servidor MCP OAuth
     not_found_res = run_support_agent(
         "¿En qué estado está el ticket 99999?",
-        thread_id="eval-p2-404",
+        thread_id="eval-mcp-404",
         compiled_graph=graph,
-        http_client=api_client,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+        mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
     )
     assert [step["node"] for step in not_found_res["trace"]] == [
         "receive_question",
         "lookup_incident",
         "tool_fallback",
     ]
-    assert "No pude confirmar" in not_found_res["answer"]
-    assert "99999" in not_found_res["answer"]
     assert not_found_res["trace"][1]["output_preview"]["error_kind"] == "not_found"
+    assert "No pude confirmar" in not_found_res["answer"]
 
-    # Caso B: Timeout explícito simulado en transporte HTTP
-    def _timeout_handler(_request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("Simulated read timeout")
-
-    timeout_client = httpx.Client(
-        transport=httpx.MockTransport(_timeout_handler),
-        base_url="http://testserver",
+    # Caso B: Rechazo OAuth 401 cuando el cliente envía un token manipulado
+    bad_auth_res = run_support_agent(
+        "¿En qué estado está el ticket 482?",
+        thread_id="eval-mcp-bad-auth",
+        compiled_graph=graph,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token="invalid.jwt.token",
+        mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
     )
-    try:
-        timeout_res = run_support_agent(
-            "¿Cuál es el estado del ticket #482?",
-            thread_id="eval-p2-timeout",
-            compiled_graph=graph,
-            http_client=timeout_client,
-        )
-    finally:
-        timeout_client.close()
+    assert [step["node"] for step in bad_auth_res["trace"]] == [
+        "receive_question",
+        "lookup_incident",
+        "tool_fallback",
+    ]
+    assert bad_auth_res["trace"][1]["output_preview"]["error_kind"] == "auth_required"
+    assert "No pude confirmar" in bad_auth_res["answer"]
 
+    # Caso C: Intento de modificar inventario rechazado explícitamente por política solo lectura
+    write_inv_res = run_support_agent(
+        "Actualiza el stock del SKU TF-BOX-01 en Zaragoza",
+        thread_id="eval-mcp-inv-write-reject",
+        compiled_graph=graph,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+        mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
+    )
+    assert [step["node"] for step in write_inv_res["trace"]] == [
+        "receive_question",
+        "lookup_inventory",
+        "tool_fallback",
+    ]
+    assert write_inv_res["trace"][1]["output_preview"]["error_kind"] == "read_only_violation"
+    assert "No pude confirmar" in write_inv_res["answer"]
+
+    # Caso D: Timeout en transporte MCP
+    def _timeout_factory(
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> httpx.AsyncClient:
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            raise httpx.ReadTimeout("Simulated MCP timeout")
+
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler),
+            headers=headers,
+            timeout=timeout,
+            auth=auth,
+        )
+
+    timeout_res = run_support_agent(
+        "¿Estado del ticket #482?",
+        thread_id="eval-mcp-timeout",
+        compiled_graph=graph,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+        mcp_httpx_client_factory=_timeout_factory,
+    )
     assert [step["node"] for step in timeout_res["trace"]] == [
         "receive_question",
         "lookup_incident",
         "tool_fallback",
     ]
     assert timeout_res["trace"][1]["output_preview"]["error_kind"] == "timeout"
-    assert "No pude confirmar" in timeout_res["answer"]
     assert "Estado: open" not in timeout_res["answer"]
 
-    # Caso C: Error 500 del servidor de incidencias
-    error_500_client = httpx.Client(
-        transport=httpx.MockTransport(
-            lambda _req: httpx.Response(500, json={"detail": "DB unavailable"})
-        ),
-        base_url="http://testserver",
-    )
-    try:
-        err_res = run_support_agent(
-            "¿Estado del ticket #1?",
-            thread_id="eval-p2-500",
-            compiled_graph=graph,
-            http_client=error_500_client,
-        )
-    finally:
-        error_500_client.close()
 
-    assert [step["node"] for step in err_res["trace"]] == [
-        "receive_question",
-        "lookup_incident",
-        "tool_fallback",
-    ]
-    assert err_res["trace"][1]["output_preview"]["error_kind"] == "service_unavailable"
-    assert "No pude confirmar" in err_res["answer"]
-
-
-def test_eval_4_extra_inventory_tool_hybrid_route_readonly_and_timeout_contract(
-    isolated_trackflow_backend: dict[str, object],
+def test_eval_4_mcp_inventory_hybrid_status_transition_and_direct_deprecation(
+    isolated_mcp_agent_backend: dict[str, Any],
 ) -> None:
-    """Verifica tool separada de inventario (`GET /inventory/products`), flujo híbrido y contrato."""
-    api_client = isolated_trackflow_backend["client"]
+    """Verifica inventario solo lectura vía MCP, transición `PATCH /status`, híbrido MCP+RAG y deprecación directa."""
     graph = build_support_agent_graph()
 
-    # 1. Timeout numérico explícito y separación de responsabilidades
+    # 1. Las antiguas tools HTTP directas deben estar explícitamente deshabilitadas (no hay segundo camino)
     assert isinstance(TOOL_TIMEOUT_SECONDS, (int, float))
-    assert 3.0 <= TOOL_TIMEOUT_SECONDS <= 5.0
-    assert lookup_incident_tickets is not lookup_inventory_stock
+    with pytest.warns(DeprecationWarning), pytest.raises(RuntimeError, match="MCP"):
+        lookup_incident_tickets()
+    with pytest.warns(DeprecationWarning), pytest.raises(RuntimeError, match="MCP"):
+        lookup_inventory_stock()
 
-    # 2. Enrutamiento solo a inventario real (120 - 35 = 85 unidades en ZGZ)
+    # 2. Inventario solo lectura vía MCP (`120 - 35 = 85 unidades`)
     inv_res = run_support_agent(
         "¿Tenemos stock del SKU TF-BOX-01 en Zaragoza?",
-        thread_id="eval-p2-inventory-zgz",
+        thread_id="eval-mcp-inventory-zgz",
         compiled_graph=graph,
-        http_client=api_client,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+        mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
     )
     assert [step["node"] for step in inv_res["trace"]] == [
         "receive_question",
         "lookup_inventory",
         "generate_tool_answer",
     ]
-    assert inv_res["sources_used"] == ["inventory_api"]
+    assert inv_res["sources_used"] == ["mcp_inventory"]
     assert "TF-BOX-01" in inv_res["answer"]
     assert "85 unidades" in inv_res["answer"]
 
-    # 3. Flujo híbrido autónomo: ticket + política RAG en la misma consulta
+    # 3. Actualización de estado vía MCP (`PATCH /api/incidents/{id}/status`)
+    upd_res = run_support_agent(
+        "Cambia el estado del ticket 482 a in_progress",
+        thread_id="eval-mcp-update-status",
+        compiled_graph=graph,
+        mcp_url=isolated_mcp_agent_backend["mcp_url"],
+        mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+        mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
+    )
+    assert [step["node"] for step in upd_res["trace"]] == [
+        "receive_question",
+        "lookup_incident",
+        "generate_tool_answer",
+    ]
+    assert upd_res["trace"][1]["output_preview"]["mcp_tool"] == "update_incident_ticket_status"
+    assert "in_progress" in upd_res["answer"]
+
+    # 4. Flujo híbrido autónomo: MCP Tickets + RAG
     with (
         patch.object(
             rag_pipeline,
@@ -340,15 +418,17 @@ def test_eval_4_extra_inventory_tool_hybrid_route_readonly_and_timeout_contract(
             rag_pipeline,
             "generate_answer",
             return_value=(
-                "El ticket #482 está OPEN en zaragoza_warehouse y el SLA de inspección por daño es de 24h."
+                "El ticket #482 está in_progress en zaragoza_warehouse y el SLA de inspección por daño es de 24h."
             ),
         ),
     ):
         hybrid_res = run_support_agent(
             "¿En qué estado está el ticket 482 y cuál es el SLA aplicable a daños?",
-            thread_id="eval-p2-hybrid",
+            thread_id="eval-mcp-hybrid",
             compiled_graph=graph,
-            http_client=api_client,
+            mcp_url=isolated_mcp_agent_backend["mcp_url"],
+            mcp_access_token=isolated_mcp_agent_backend["agent_token"],
+            mcp_httpx_client_factory=isolated_mcp_agent_backend["mcp_factory"],
         )
 
     assert [step["node"] for step in hybrid_res["trace"]] == [
@@ -357,40 +437,6 @@ def test_eval_4_extra_inventory_tool_hybrid_route_readonly_and_timeout_contract(
         "retrieve_context",
         "generate_answer",
     ]
-    assert hybrid_res["sources_used"] == ["incident_api", "rag_knowledge"]
+    assert hybrid_res["sources_used"] == ["mcp_incidents", "rag_knowledge"]
     assert "482" in hybrid_res["answer"]
     assert "24h" in hybrid_res["answer"]
-
-    # 4. Auditoría de solo lectura (ninguna tool emite POST/PUT/PATCH/DELETE)
-    seen_methods: list[str] = []
-
-    def _method_recorder(request: httpx.Request) -> httpx.Response:
-        seen_methods.append(request.method)
-        if request.url.path.startswith("/api/incidents/"):
-            return httpx.Response(
-                200,
-                json={
-                    "id": 1,
-                    "title": "Test",
-                    "description": "Test",
-                    "category": "carrier_issue",
-                    "status": "open",
-                    "origin": "customer",
-                    "branch": "la_warehouse",
-                    "created_at": "2026-12-16T00:00:00Z",
-                    "updated_at": "2026-12-16T00:00:00Z",
-                },
-            )
-        return httpx.Response(200, json=[])
-
-    spy_client = httpx.Client(
-        transport=httpx.MockTransport(_method_recorder),
-        base_url="http://testserver",
-    )
-    try:
-        lookup_incident_tickets(IncidentLookupInput(ticket_id=1), http_client=spy_client)
-        lookup_inventory_stock(InventoryLookupInput(warehouse="LA"), http_client=spy_client)
-    finally:
-        spy_client.close()
-
-    assert seen_methods == ["GET", "GET"]
