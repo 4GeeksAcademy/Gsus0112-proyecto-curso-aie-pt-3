@@ -48,6 +48,8 @@ class AgentState(TypedDict, total=False):
     pending_memory_proposal: dict[str, Any] | None
     memory_resolution: dict[str, Any] | None
     memory_resolution_prefix: str | None
+    guardrail_block: dict[str, Any] | None
+    triggered_guardrails: Annotated[list[str], operator.add]
     sources_used: Annotated[list[str], operator.add]
     answer: str
     error: str | None

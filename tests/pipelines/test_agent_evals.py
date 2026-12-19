@@ -218,6 +218,8 @@ def test_structural_compile_validation_minimal_state_and_http_endpoint(
         "pending_memory_proposal",
         "memory_resolution",
         "memory_resolution_prefix",
+        "guardrail_block",
+        "triggered_guardrails",
         "sources_used",
         "answer",
         "error",
