@@ -75,6 +75,7 @@ def isolated_mcp_agent_backend(
     traces_dir = tmp_path / "agent_traces"
     monkeypatch.setattr(agent_state, "AGENT_TRACES_DIR", traces_dir)
     monkeypatch.setitem(os.environ, "INCIDENTS_DB_PATH", str(tmp_path / "incidents.db"))
+    monkeypatch.setenv("AGENT_MEMORY_DB_PATH", str(tmp_path / "tools_agent_memory.db"))
 
     init_db()
     t1 = create_incident(

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException, status
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel
 
 from .graph import run_support_agent
+from .memory_store import MemoryStore
 from .schemas import AgentQueryRequest, AgentQueryResponse, AgentTraceResponse
 from .state import get_agent_trace
 
@@ -54,6 +58,8 @@ def query_support_agent(payload: AgentQueryRequest) -> AgentQueryResponse:
         answer=outcome["answer"],
         error=outcome.get("error"),
         sources_used=outcome.get("sources_used", []),
+        pending_memory_proposal=outcome.get("pending_memory_proposal"),
+        memory_resolution=outcome.get("memory_resolution"),
         checkpoints_count=outcome["checkpoints_count"],
         trace=outcome["trace"],
     )
@@ -78,6 +84,48 @@ def read_agent_trace(thread_id: str) -> AgentTraceResponse:
         answer=record["answer"],
         error=record.get("error"),
         sources_used=record.get("sources_used", []),
+        pending_memory_proposal=record.get("pending_memory_proposal"),
+        memory_resolution=record.get("memory_resolution"),
         checkpoints_count=record["checkpoints_count"],
         trace=record["trace"],
     )
+
+
+class MemoryListResponse(BaseModel):
+    count: int
+    memories: list[dict[str, Any]]
+
+
+class MemoryAuditResponse(BaseModel):
+    count: int
+    events: list[dict[str, Any]]
+
+
+class MemoryConsolidateResponse(BaseModel):
+    expired_proposals_discarded: int
+    expired_memories_removed: int
+    evicted_for_capacity: int
+
+
+@router.get("/memories", response_model=MemoryListResponse)
+def list_consolidated_memories() -> MemoryListResponse:
+    """Lista las memorias operativas consolidadas vigentes (interfaz explícita de lectura)."""
+    rows = MemoryStore().list_memories()
+    return MemoryListResponse(count=len(rows), memories=rows)
+
+
+@router.get("/memory-audit", response_model=MemoryAuditResponse)
+def list_memory_audit_events(
+    thread_id: str | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+) -> MemoryAuditResponse:
+    """Lista el registro auditable de propuestas y decisiones (aprobadas, rechazadas o descartadas)."""
+    events = MemoryStore().list_audit_events(thread_id=thread_id, limit=limit)
+    return MemoryAuditResponse(count=len(events), events=events)
+
+
+@router.post("/memory/consolidate", response_model=MemoryConsolidateResponse)
+def trigger_memory_consolidation() -> MemoryConsolidateResponse:
+    """Ejecuta limpieza TTL y consolidación acotada de la memoria operativa."""
+    stats = MemoryStore().consolidate_and_cleanup()
+    return MemoryConsolidateResponse(**stats)

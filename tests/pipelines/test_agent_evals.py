@@ -28,6 +28,7 @@ def isolated_trace_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     traces_dir = tmp_path / "agent_traces"
     monkeypatch.setattr("services.agent.graph.AGENT_TRACES_DIR", traces_dir)
     monkeypatch.setattr("services.agent.state.AGENT_TRACES_DIR", traces_dir)
+    monkeypatch.setenv("AGENT_MEMORY_DB_PATH", str(tmp_path / "test_agent_memory.db"))
     return traces_dir
 
 
@@ -207,11 +208,16 @@ def test_structural_compile_validation_minimal_state_and_http_endpoint(
     # 1. Estado mínimo explícito (sin lista de historial conversacional multi-turno)
     assert set(AgentState.__annotations__.keys()) == {
         "question",
+        "raw_question",
         "is_valid_question",
         "route_plan",
         "retrieved_context",
+        "memory_hits",
         "incident_result",
         "inventory_result",
+        "pending_memory_proposal",
+        "memory_resolution",
+        "memory_resolution_prefix",
         "sources_used",
         "answer",
         "error",
