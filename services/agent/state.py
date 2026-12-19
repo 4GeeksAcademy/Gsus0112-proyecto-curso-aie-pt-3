@@ -38,11 +38,16 @@ class AgentState(TypedDict, total=False):
     """Estado mínimo que viaja entre nodos del grafo de soporte TrackFlow."""
 
     question: str
+    raw_question: str
     is_valid_question: bool
     route_plan: list[str]
     retrieved_context: list[dict[str, Any]]
+    memory_hits: list[dict[str, Any]]
     incident_result: dict[str, Any] | None
     inventory_result: dict[str, Any] | None
+    pending_memory_proposal: dict[str, Any] | None
+    memory_resolution: dict[str, Any] | None
+    memory_resolution_prefix: str | None
     sources_used: Annotated[list[str], operator.add]
     answer: str
     error: str | None

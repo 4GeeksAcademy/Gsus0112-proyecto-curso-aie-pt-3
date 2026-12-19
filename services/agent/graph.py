@@ -45,6 +45,13 @@ from .mcp_client import (
     invoke_mcp_incident_tool,
     invoke_mcp_inventory_tool,
 )
+from .memory_policy import (
+    classify_proposal_decision,
+    evaluate_memory_worthiness,
+    parse_structured_agent_output,
+    validate_memory_candidate,
+)
+from .memory_store import MemoryStore
 from .state import (
     AGENT_TRACES_DIR,
     AgentState,
@@ -275,37 +282,229 @@ def _get_runtime_mcp_options(
     )
 
 
-def receive_question_node(state: AgentState) -> dict[str, Any]:
-    """Nodo 1: valida la pregunta y decide autónomamente qué fuentes consultar."""
+def _get_memory_store(config: Optional[RunnableConfig]) -> MemoryStore:
+    cfg = (config or {}).get("configurable", {})
+    store = cfg.get("memory_store")
+    if isinstance(store, MemoryStore):
+        return store
+    return MemoryStore()
+
+
+def _get_thread_id(config: Optional[RunnableConfig]) -> str:
+    cfg = (config or {}).get("configurable", {})
+    return str(cfg.get("thread_id") or "default-thread")
+
+
+def _apply_memory_self_evaluation(
+    *,
+    state: AgentState,
+    base_answer: str,
+    config: Optional[RunnableConfig],
+    allow_contextual_override: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    """Evalúa en la misma respuesta si hay un hecho memorizable y propone confirmación al usuario."""
+    store = _get_memory_store(config)
+    thread_id = _get_thread_id(config)
+    raw_q = state.get("raw_question") or state.get("question") or ""
+    existing_memories = state.get("memory_hits") or []
+
+    parsed = parse_structured_agent_output(base_answer)
+    answer_text = parsed.respuesta_usuario
+
+    # Garantizar regla: máximo 1 propuesta pendiente abierta a la vez por conversación
+    already_pending = store.get_pending_proposal(thread_id)
+    if already_pending is not None:
+        return answer_text, already_pending
+
+    draft = parsed.propuesta_memoria
+    guard_res = validate_memory_candidate(draft.proposed_content, category=draft.category) if draft else None
+
+    if draft is None:
+        draft, guard_res = evaluate_memory_worthiness(
+            raw_q,
+            existing_memories=existing_memories,
+        )
+
+    pending_record: dict[str, Any] | None = None
+    if guard_res is not None and not guard_res.allowed:
+        store.record_blocked_candidate(
+            thread_id=thread_id,
+            originating_message=raw_q,
+            attempted_content=draft.proposed_content if draft else raw_q,
+            reason=guard_res.reason or "Bloqueado por política de memoria de TrackFlow.",
+        )
+        prefix = (
+            "No puedo almacenar esa información en la memoria persistente."
+            if allow_contextual_override
+            else answer_text
+        )
+        answer_text = f"{prefix}\n\n⛔ Nota de política de memoria (TrackFlow): {guard_res.reason}"
+    elif draft is not None and guard_res is not None and guard_res.allowed:
+        pending_record = store.create_pending_proposal(
+            thread_id=thread_id,
+            category=draft.category,
+            memory_key=draft.memory_key,
+            proposed_content=draft.proposed_content,
+            rationale=draft.rationale,
+            originating_message=raw_q,
+            carrier=draft.carrier,
+            country=draft.country,
+            entity=draft.entity,
+        )
+        lead = (
+            "Entendido. Esta actualización operativa no modifica la base de conocimiento estática sin tu aprobación."
+            if allow_contextual_override
+            else answer_text
+        )
+        answer_text = (
+            f"{lead}\n\n"
+            f"💡 **Propuesta de memoria** (`{draft.category}` · clave `{draft.memory_key}`):\n"
+            f"\"{draft.proposed_content}\"\n"
+            f"Motivo: {draft.rationale}\n"
+            "¿Quieres que recuerde esto para futuras sesiones? (Responde **sí** para guardar, "
+            "**no** para descartar o indica qué edición aplicar)."
+        )
+
+    res_prefix = state.get("memory_resolution_prefix")
+    if res_prefix:
+        answer_text = f"{res_prefix}\n\n{answer_text}"
+
+    return answer_text, pending_record
+
+
+def receive_question_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict[str, Any]:
+    """Nodo 1: evalúa primero si hay propuesta de memoria pendiente; luego valida y enruta."""
     t0 = time.perf_counter()
     raw_q = state.get("question", "")
     cleaned_q = raw_q.strip() if isinstance(raw_q, str) else ""
     is_valid = len(cleaned_q) >= 2
-    route_plan = classify_route_plan(cleaned_q) if is_valid else []
-    duration_ms = (time.perf_counter() - t0) * 1000.0
 
+    store = _get_memory_store(config)
+    thread_id = _get_thread_id(config)
+    pending = store.get_pending_proposal(thread_id) if is_valid else None
+
+    effective_q = cleaned_q
+    resolution_record: dict[str, Any] | None = None
+    resolution_prefix: str | None = None
+    route_plan: list[str] = []
+
+    if is_valid and pending is not None:
+        decision_res = classify_proposal_decision(cleaned_q, pending)
+        if decision_res.decision == "approve":
+            guard = validate_memory_candidate(
+                pending["proposed_content"],
+                category=pending["category"],
+            )
+            if guard.allowed:
+                resolution_record = store.resolve_pending_proposal(
+                    thread_id=thread_id,
+                    decision="approved",
+                    user_reply=cleaned_q,
+                    rationale=decision_res.rationale,
+                )
+                resolution_prefix = (
+                    f"✅ Memoria aprobada y consolidada (`{resolution_record['memory_key']}`): "
+                    f"{resolution_record['final_content']}"
+                )
+            else:
+                resolution_record = store.resolve_pending_proposal(
+                    thread_id=thread_id,
+                    decision="blocked_guardrail",
+                    user_reply=cleaned_q,
+                    rationale=guard.reason,
+                )
+                resolution_prefix = f"⛔ No se pudo guardar en memoria: {guard.reason}"
+        elif decision_res.decision == "edit":
+            edited = decision_res.edited_content or pending["proposed_content"]
+            guard = validate_memory_candidate(edited, category=pending["category"])
+            if guard.allowed:
+                resolution_record = store.resolve_pending_proposal(
+                    thread_id=thread_id,
+                    decision="edited_and_approved",
+                    user_reply=cleaned_q,
+                    final_content=edited,
+                    rationale=decision_res.rationale,
+                )
+                resolution_prefix = (
+                    f"✅ Memoria editada y consolidada (`{resolution_record['memory_key']}`): "
+                    f"{resolution_record['final_content']}"
+                )
+            else:
+                resolution_record = store.resolve_pending_proposal(
+                    thread_id=thread_id,
+                    decision="blocked_guardrail",
+                    user_reply=cleaned_q,
+                    rationale=guard.reason,
+                )
+                resolution_prefix = f"⛔ La edición propuesta viola las políticas de TrackFlow y fue bloqueada: {guard.reason}"
+        elif decision_res.decision == "reject":
+            resolution_record = store.resolve_pending_proposal(
+                thread_id=thread_id,
+                decision="rejected",
+                user_reply=cleaned_q,
+                rationale=decision_res.rationale,
+            )
+            resolution_prefix = "Entendido, descarté la propuesta de memoria y el almacén quedó sin cambios."
+        else:
+            resolution_record = store.resolve_pending_proposal(
+                thread_id=thread_id,
+                decision="discarded_ambiguous",
+                user_reply=cleaned_q,
+                rationale=decision_res.rationale,
+            )
+            resolution_prefix = (
+                "ℹ️ Propuesta de memoria pendiente descartada por defecto ante falta de confirmación clara "
+                "(cambio de tema o ambigüedad)."
+            )
+
+        if decision_res.follow_up_question and len(decision_res.follow_up_question.strip()) >= 2:
+            effective_q = decision_res.follow_up_question.strip()
+            route_plan = classify_route_plan(effective_q)
+        else:
+            route_plan = ["memory_decision_only"]
+    elif is_valid:
+        route_plan = classify_route_plan(effective_q)
+
+    memory_hits: list[dict[str, Any]] = []
+    if is_valid and route_plan != ["memory_decision_only"]:
+        memory_hits = store.read_relevant_memories(effective_q)
+
+    duration_ms = (time.perf_counter() - t0) * 1000.0
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="receive_question",
         duration_ms=duration_ms,
         summary=(
-            f"Pregunta validada; plan de enrutamiento={route_plan}"
-            if is_valid
-            else "Pregunta vacía o inválida"
+            f"Propuesta resuelta ({resolution_record['decision']}); plan={route_plan}"
+            if resolution_record
+            else (
+                f"Pregunta validada; plan de enrutamiento={route_plan}"
+                if is_valid
+                else "Pregunta vacía o inválida"
+            )
         ),
         output_preview={
-            "question": cleaned_q,
+            "question": effective_q,
             "is_valid_question": is_valid,
             "route_plan": route_plan,
+            "memory_hits_count": len(memory_hits),
+            "memory_resolution": resolution_record,
         },
     )
-    return {
-        "question": cleaned_q,
+    out: dict[str, Any] = {
+        "question": effective_q,
+        "raw_question": cleaned_q,
         "is_valid_question": is_valid,
         "route_plan": route_plan,
+        "memory_hits": memory_hits,
+        "memory_resolution": resolution_record,
+        "memory_resolution_prefix": resolution_prefix,
         "error": None if is_valid else INVALID_QUESTION_MESSAGE,
         "trace": [step],
     }
+    if memory_hits:
+        out["sources_used"] = ["agent_memory"]
+    return out
 
 
 def _select_incident_mcp_call(question: str) -> tuple[str, dict[str, Any]]:
@@ -464,13 +663,21 @@ def retrieve_context_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def generate_answer_node(state: AgentState) -> dict[str, Any]:
-    """Nodo de generación RAG (y mixta con tools si aplica) usando `generate_answer`."""
+def _format_memory_block(memories: list[dict[str, Any]]) -> str:
+    lines = [
+        f"- [{m['category']} | {m['memory_key']} | confirmaciones={m['confirmations_count']}] {m['content']}"
+        for m in memories
+    ]
+    return "Memoria operativa confirmada previamente por TrackFlow CX:\n" + "\n".join(lines)
+
+
+def generate_answer_node(state: AgentState, config: Optional[RunnableConfig] = None) -> dict[str, Any]:
+    """Nodo de generación RAG (y mixta con tools/memoria) + auto-evaluación en una sola llamada."""
     t0 = time.perf_counter()
     question = state["question"]
     chunks = list(state.get("retrieved_context") or [])
+    memory_hits = list(state.get("memory_hits") or [])
 
-    # Si hubo ejecución híbrida con datos en vivo de tools, adjuntarlos como contexto explícito
     combined_context = list(chunks)
     tool_summary = _format_tool_answer(state)
     if tool_summary:
@@ -483,46 +690,78 @@ def generate_answer_node(state: AgentState) -> dict[str, Any]:
                 "score": 1.0,
             },
         )
+    if memory_hits:
+        combined_context.insert(
+            0,
+            {
+                "source_document": "trackflow-agent-memory",
+                "section": "Memoria operativa verificada de soporte CX",
+                "text": _format_memory_block(memory_hits),
+                "score": 1.0,
+            },
+        )
 
-    answer = rag_pipeline.generate_answer(question=question, context=combined_context)
+    raw_answer = rag_pipeline.generate_answer(question=question, context=combined_context)
+    final_answer, pending_prop = _apply_memory_self_evaluation(
+        state=state,
+        base_answer=raw_answer,
+        config=config,
+    )
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="generate_answer",
         duration_ms=duration_ms,
-        summary="Respuesta generada con LLM a partir del contexto recuperado",
+        summary="Respuesta generada con LLM y auto-evaluación de memoria",
         output_preview={
-            "answer_length": len(answer),
-            "answer_preview": answer[:160],
+            "answer_length": len(final_answer),
+            "answer_preview": final_answer[:160],
             "included_tool_data": bool(tool_summary),
+            "included_memory_hits": len(memory_hits),
+            "proposed_memory_key": pending_prop["memory_key"] if pending_prop else None,
         },
     )
     return {
-        "answer": answer,
+        "answer": final_answer,
+        "pending_memory_proposal": pending_prop,
         "error": None,
         "trace": [step],
     }
 
 
-def generate_tool_answer_node(state: AgentState) -> dict[str, Any]:
-    """Nodo de respuesta directa desde datos en vivo verificados por las tools."""
+def generate_tool_answer_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> dict[str, Any]:
+    """Nodo de respuesta directa desde datos en vivo + memoria + auto-evaluación."""
     t0 = time.perf_counter()
-    answer = _format_tool_answer(state)
+    raw_answer = _format_tool_answer(state)
+    memory_hits = list(state.get("memory_hits") or [])
+    if memory_hits:
+        raw_answer = f"{raw_answer}\n\n{_format_memory_block(memory_hits)}"
+
+    final_answer, pending_prop = _apply_memory_self_evaluation(
+        state=state,
+        base_answer=raw_answer,
+        config=config,
+    )
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="generate_tool_answer",
         duration_ms=duration_ms,
-        summary="Respuesta estructurada a partir de datos en vivo de API interna",
+        summary="Respuesta estructurada desde MCP + auto-evaluación de memoria",
         output_preview={
-            "answer_length": len(answer),
-            "answer_preview": answer[:160],
+            "answer_length": len(final_answer),
+            "answer_preview": final_answer[:160],
+            "included_memory_hits": len(memory_hits),
+            "proposed_memory_key": pending_prop["memory_key"] if pending_prop else None,
         },
     )
     return {
-        "answer": answer,
+        "answer": final_answer,
+        "pending_memory_proposal": pending_prop,
         "error": None,
         "trace": [step],
     }
@@ -545,6 +784,9 @@ def tool_fallback_node(state: AgentState) -> dict[str, Any]:
         f"No pude confirmar esa información en el sistema en vivo en este momento: {detail} "
         "Por seguridad, no se inventa ningún estado de ticket ni nivel de stock sin confirmación real."
     )
+    if state.get("memory_resolution_prefix"):
+        honest_answer = f"{state['memory_resolution_prefix']}\n\n{honest_answer}"
+
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
@@ -564,19 +806,59 @@ def tool_fallback_node(state: AgentState) -> dict[str, Any]:
     }
 
 
-def no_context_fallback_node(state: AgentState) -> dict[str, Any]:
-    """Nodo fallback RAG: responde con honestidad cuando ningún chunk supera `min_score`."""
+def no_context_fallback_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> dict[str, Any]:
+    """Nodo fallback RAG: evalúa si hay propuesta operativa / guardrail o devuelve NO_CONTEXT_ANSWER."""
     t0 = time.perf_counter()
+    final_answer, pending_prop = _apply_memory_self_evaluation(
+        state=state,
+        base_answer=NO_CONTEXT_ANSWER,
+        config=config,
+        allow_contextual_override=True,
+    )
     duration_ms = (time.perf_counter() - t0) * 1000.0
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="no_context_fallback",
         duration_ms=duration_ms,
-        summary="Sin contexto por encima de min_score; activada respuesta honesta sin LLM",
-        output_preview={"answer_preview": NO_CONTEXT_ANSWER[:160]},
+        summary=(
+            f"Sin chunks RAG; auto-evaluación propuso memoria ({pending_prop['memory_key']})"
+            if pending_prop
+            else "Sin contexto por encima de min_score; activada respuesta honesta sin LLM"
+        ),
+        output_preview={
+            "answer_preview": final_answer[:160],
+            "proposed_memory_key": pending_prop["memory_key"] if pending_prop else None,
+        },
     )
     return {
-        "answer": NO_CONTEXT_ANSWER,
+        "answer": final_answer,
+        "pending_memory_proposal": pending_prop,
+        "error": None,
+        "trace": [step],
+    }
+
+
+def memory_decision_only_node(state: AgentState) -> dict[str, Any]:
+    """Finaliza el turno cuando el usuario únicamente confirmó, editó o rechazó la propuesta pendiente."""
+    t0 = time.perf_counter()
+    answer = state.get("memory_resolution_prefix") or "Decisión sobre la propuesta de memoria registrada."
+    resolution = state.get("memory_resolution") or {}
+    duration_ms = (time.perf_counter() - t0) * 1000.0
+    step = make_trace_step(
+        existing_trace=state.get("trace"),
+        node="memory_decision_only",
+        duration_ms=duration_ms,
+        summary=f"Confirmación de memoria procesada ({resolution.get('decision', 'unknown')})",
+        output_preview={
+            "decision": resolution.get("decision"),
+            "persisted": resolution.get("persisted"),
+            "memory_key": resolution.get("memory_key"),
+        },
+    )
+    return {
+        "answer": answer,
         "error": None,
         "trace": [step],
     }
@@ -602,11 +884,19 @@ def invalid_question_node(state: AgentState) -> dict[str, Any]:
 
 def route_after_receive(
     state: AgentState,
-) -> Literal["lookup_incident", "lookup_inventory", "retrieve_context", "invalid_question"]:
-    """Arista condicional inicial: enruta según validez y `route_plan` autónomo."""
+) -> Literal[
+    "memory_decision_only",
+    "lookup_incident",
+    "lookup_inventory",
+    "retrieve_context",
+    "invalid_question",
+]:
+    """Arista condicional inicial: enruta según validez, resolución de memoria y `route_plan`."""
     if not state.get("is_valid_question"):
         return "invalid_question"
     plan = state.get("route_plan") or ["rag"]
+    if plan[0] == "memory_decision_only":
+        return "memory_decision_only"
     if plan[0] == "incident_tool":
         return "lookup_incident"
     if plan[0] == "inventory_tool":
@@ -646,13 +936,18 @@ def route_after_inventory(
 def route_after_retrieve(
     state: AgentState,
 ) -> Literal["generate_answer", "no_context_fallback"]:
-    """Arista condicional tras `retrieve_context`: genera si hay chunks o datos de tool válidos."""
+    """Arista condicional tras `retrieve_context`: genera si hay chunks, datos MCP o memoria previa."""
     chunks = state.get("retrieved_context") or []
     has_tool_data = bool(
         (state.get("incident_result") or {}).get("found")
         or (state.get("inventory_result") or {}).get("found")
     )
-    return "generate_answer" if (len(chunks) > 0 or has_tool_data) else "no_context_fallback"
+    has_memory_hits = len(state.get("memory_hits") or []) > 0
+    return (
+        "generate_answer"
+        if (len(chunks) > 0 or has_tool_data or has_memory_hits)
+        else "no_context_fallback"
+    )
 
 
 def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
@@ -660,6 +955,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
     workflow = StateGraph(AgentState)
 
     workflow.add_node("receive_question", receive_question_node)
+    workflow.add_node("memory_decision_only", memory_decision_only_node)
     workflow.add_node("lookup_incident", lookup_incident_node)
     workflow.add_node("lookup_inventory", lookup_inventory_node)
     workflow.add_node("retrieve_context", retrieve_context_node)
@@ -674,6 +970,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
         "receive_question",
         route_after_receive,
         {
+            "memory_decision_only": "memory_decision_only",
             "lookup_incident": "lookup_incident",
             "lookup_inventory": "lookup_inventory",
             "retrieve_context": "retrieve_context",
@@ -707,6 +1004,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
             "no_context_fallback": "no_context_fallback",
         },
     )
+    workflow.add_edge("memory_decision_only", END)
     workflow.add_edge("generate_answer", END)
     workflow.add_edge("generate_tool_answer", END)
     workflow.add_edge("tool_fallback", END)
@@ -731,6 +1029,7 @@ def run_support_agent(
     mcp_url: str | None = None,
     mcp_access_token: str | None = None,
     mcp_httpx_client_factory: Any | None = None,
+    memory_store: MemoryStore | None = None,
 ) -> dict[str, Any]:
     """Ejecuta el grafo compilado, inspecciona checkpoints y guarda el trace consultable."""
     graph = compiled_graph if compiled_graph is not None else compiled_support_agent
@@ -742,15 +1041,34 @@ def run_support_agent(
         configurable["mcp_access_token"] = mcp_access_token
     if mcp_httpx_client_factory is not None:
         configurable["mcp_httpx_client_factory"] = mcp_httpx_client_factory
+    if memory_store is not None:
+        configurable["memory_store"] = memory_store
     config = {"configurable": configurable}
 
+    history_config = {"configurable": {"thread_id": active_thread_id}}
+    prior_snap = graph.get_state(history_config)
+    prior_values = prior_snap.values if prior_snap and prior_snap.values else {}
+    prev_trace_len = len(prior_values.get("trace") or [])
+    prev_sources_len = len(prior_values.get("sources_used") or [])
+
     final_state = graph.invoke(
-        {"question": question, "trace": [], "sources_used": []},
+        {
+            "question": question,
+            "raw_question": question,
+            "retrieved_context": [],
+            "memory_hits": [],
+            "incident_result": None,
+            "inventory_result": None,
+            "pending_memory_proposal": None,
+            "memory_resolution": None,
+            "memory_resolution_prefix": None,
+            "error": None,
+            "trace": [],
+            "sources_used": [],
+        },
         config=config,
     )
 
-    # Extraer conteo de checkpoints guardados por LangGraph en esta corrida (sin objetos no serializables)
-    history_config = {"configurable": {"thread_id": active_thread_id}}
     history_snapshots = list(graph.get_state_history(history_config))
     checkpoint_nodes = [
         {
@@ -760,15 +1078,20 @@ def run_support_agent(
         for snap in history_snapshots
     ]
 
+    turn_trace = list(final_state.get("trace", []))[prev_trace_len:]
+    turn_sources = list(final_state.get("sources_used", []))[prev_sources_len:]
+
     result_payload: dict[str, Any] = {
         "thread_id": active_thread_id,
         "question": final_state.get("question", ""),
         "answer": final_state.get("answer", ""),
         "error": final_state.get("error"),
-        "sources_used": final_state.get("sources_used", []),
+        "sources_used": turn_sources,
+        "pending_memory_proposal": final_state.get("pending_memory_proposal"),
+        "memory_resolution": final_state.get("memory_resolution"),
         "checkpoints_count": len(history_snapshots),
         "checkpoints": checkpoint_nodes,
-        "trace": final_state.get("trace", []),
+        "trace": turn_trace,
     }
 
     if persist_trace:
