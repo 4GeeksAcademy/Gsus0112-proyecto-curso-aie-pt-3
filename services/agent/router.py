@@ -15,8 +15,14 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel
 
 from .graph import run_support_agent
+from .harness import get_guardrail_summary
 from .memory_store import MemoryStore
-from .schemas import AgentQueryRequest, AgentQueryResponse, AgentTraceResponse
+from .schemas import (
+    AgentQueryRequest,
+    AgentQueryResponse,
+    AgentTraceResponse,
+    GuardrailSummaryResponse,
+)
 from .state import get_agent_trace
 
 router = APIRouter(prefix="/agent", tags=["Agent"])
@@ -34,6 +40,8 @@ def query_support_agent(payload: AgentQueryRequest) -> AgentQueryResponse:
         outcome = run_support_agent(
             payload.question,
             thread_id=payload.thread_id,
+            session_role=payload.session_role,
+            authorized_order_ids=payload.authorized_order_ids,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -58,6 +66,7 @@ def query_support_agent(payload: AgentQueryRequest) -> AgentQueryResponse:
         answer=outcome["answer"],
         error=outcome.get("error"),
         sources_used=outcome.get("sources_used", []),
+        triggered_guardrails=outcome.get("triggered_guardrails", []),
         pending_memory_proposal=outcome.get("pending_memory_proposal"),
         memory_resolution=outcome.get("memory_resolution"),
         checkpoints_count=outcome["checkpoints_count"],
@@ -84,6 +93,7 @@ def read_agent_trace(thread_id: str) -> AgentTraceResponse:
         answer=record["answer"],
         error=record.get("error"),
         sources_used=record.get("sources_used", []),
+        triggered_guardrails=record.get("triggered_guardrails", []),
         pending_memory_proposal=record.get("pending_memory_proposal"),
         memory_resolution=record.get("memory_resolution"),
         checkpoints_count=record["checkpoints_count"],
@@ -129,3 +139,10 @@ def trigger_memory_consolidation() -> MemoryConsolidateResponse:
     """Ejecuta limpieza TTL y consolidación acotada de la memoria operativa."""
     stats = MemoryStore().consolidate_and_cleanup()
     return MemoryConsolidateResponse(**stats)
+
+
+@router.get("/guardrails/summary", response_model=GuardrailSummaryResponse)
+def read_guardrails_summary() -> GuardrailSummaryResponse:
+    """Devuelve resumen de activaciones de guardrails por tipo de fallo (`security|content|structural`)."""
+    summary = get_guardrail_summary()
+    return GuardrailSummaryResponse(**summary)

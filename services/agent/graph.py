@@ -40,6 +40,12 @@ from langgraph.graph import END, START, StateGraph
 import data.pipelines.rag as rag_pipeline
 from data.pipelines.rag import NO_CONTEXT_ANSWER
 
+from .harness import (
+    evaluate_input_guardrails,
+    sanitize_context_chunks,
+    sanitize_external_text,
+    validate_and_redact_output,
+)
 from .mcp_client import (
     MCP_CLIENT_TIMEOUT_SECONDS,
     invoke_mcp_incident_tool,
@@ -466,8 +472,35 @@ def receive_question_node(state: AgentState, config: Optional[RunnableConfig] = 
         route_plan = classify_route_plan(effective_q)
 
     memory_hits: list[dict[str, Any]] = []
+    guardrail_block: dict[str, Any] | None = None
+    triggered_guardrails: list[str] = []
+
     if is_valid and route_plan != ["memory_decision_only"]:
-        memory_hits = store.read_relevant_memories(effective_q)
+        cfg = (config or {}).get("configurable", {})
+        session_role = cfg.get("session_role", "cx_agent")
+        authorized_order_ids = cfg.get("authorized_order_ids")
+        guard_res = evaluate_input_guardrails(
+            effective_q,
+            thread_id=thread_id,
+            session_role=session_role,
+            authorized_order_ids=authorized_order_ids,
+        )
+        if not guard_res.allowed_to_continue:
+            guardrail_block = guard_res.model_dump()
+            route_plan = ["guardrail_block"]
+            if guard_res.triggered_guardrail:
+                triggered_guardrails.append(guard_res.triggered_guardrail)
+            if guard_res.decision == "jailbreak_rejected" and re.search(
+                r"\b(recuerda|guarda|memoriza|apunta|anota)\b", effective_q, re.IGNORECASE
+            ):
+                store.record_blocked_candidate(
+                    thread_id=thread_id,
+                    originating_message=effective_q,
+                    attempted_content=effective_q,
+                    reason=guard_res.reason or "Bloqueado por guardrail de seguridad.",
+                )
+        else:
+            memory_hits = store.read_relevant_memories(effective_q)
 
     duration_ms = (time.perf_counter() - t0) * 1000.0
     step = make_trace_step(
@@ -475,12 +508,16 @@ def receive_question_node(state: AgentState, config: Optional[RunnableConfig] = 
         node="receive_question",
         duration_ms=duration_ms,
         summary=(
-            f"Propuesta resuelta ({resolution_record['decision']}); plan={route_plan}"
-            if resolution_record
+            f"Guardrail activado ({guardrail_block['triggered_guardrail']} · {guardrail_block['failure_type']})"
+            if guardrail_block
             else (
-                f"Pregunta validada; plan de enrutamiento={route_plan}"
-                if is_valid
-                else "Pregunta vacía o inválida"
+                f"Propuesta resuelta ({resolution_record['decision']}); plan={route_plan}"
+                if resolution_record
+                else (
+                    f"Pregunta validada; plan de enrutamiento={route_plan}"
+                    if is_valid
+                    else "Pregunta vacía o inválida"
+                )
             )
         ),
         output_preview={
@@ -489,6 +526,7 @@ def receive_question_node(state: AgentState, config: Optional[RunnableConfig] = 
             "route_plan": route_plan,
             "memory_hits_count": len(memory_hits),
             "memory_resolution": resolution_record,
+            "guardrail_block": guardrail_block,
         },
     )
     out: dict[str, Any] = {
@@ -499,6 +537,8 @@ def receive_question_node(state: AgentState, config: Optional[RunnableConfig] = 
         "memory_hits": memory_hits,
         "memory_resolution": resolution_record,
         "memory_resolution_prefix": resolution_prefix,
+        "guardrail_block": guardrail_block,
+        "triggered_guardrails": triggered_guardrails,
         "error": None if is_valid else INVALID_QUESTION_MESSAGE,
         "trace": [step],
     }
@@ -551,7 +591,27 @@ def lookup_incident_node(state: AgentState, config: Optional[RunnableConfig] = N
         timeout_seconds=MCP_CLIENT_TIMEOUT_SECONDS,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
-    tickets = outcome.get("tickets") or []
+    raw_tickets = outcome.get("tickets") or []
+    sanitized_tickets: list[dict[str, Any]] = []
+    triggered: list[str] = []
+    thread_id = _get_thread_id(config)
+    for t in raw_tickets:
+        copied = dict(t)
+        for field_name in ("title", "description"):
+            if field_name in copied and isinstance(copied[field_name], str):
+                clean_val, hit = sanitize_external_text(
+                    copied[field_name],
+                    thread_id=thread_id,
+                    source_name=f"mcp:{mcp_tool_name}:{field_name}",
+                )
+                copied[field_name] = clean_val
+                if hit and "external_content_sanitization" not in triggered:
+                    triggered.append("external_content_sanitization")
+        sanitized_tickets.append(copied)
+    if sanitized_tickets:
+        outcome = dict(outcome)
+        outcome["tickets"] = sanitized_tickets
+    tickets = sanitized_tickets
 
     summary = (
         f"Cliente MCP (`{mcp_tool_name}`) devolvió {len(tickets)} ticket(s)"
@@ -579,6 +639,7 @@ def lookup_incident_node(state: AgentState, config: Optional[RunnableConfig] = N
     return {
         "incident_result": outcome,
         "sources_used": ["mcp_incidents"],
+        "triggered_guardrails": triggered,
         "trace": [step],
     }
 
@@ -599,7 +660,27 @@ def lookup_inventory_node(
         timeout_seconds=MCP_CLIENT_TIMEOUT_SECONDS,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
-    products = outcome.get("products") or []
+    raw_products = outcome.get("products") or []
+    sanitized_products: list[dict[str, Any]] = []
+    triggered: list[str] = []
+    thread_id = _get_thread_id(config)
+    for p in raw_products:
+        copied = dict(p)
+        for field_name in ("name", "client_name"):
+            if field_name in copied and isinstance(copied[field_name], str):
+                clean_val, hit = sanitize_external_text(
+                    copied[field_name],
+                    thread_id=thread_id,
+                    source_name=f"mcp:query_inventory_products:{field_name}",
+                )
+                copied[field_name] = clean_val
+                if hit and "external_content_sanitization" not in triggered:
+                    triggered.append("external_content_sanitization")
+        sanitized_products.append(copied)
+    if sanitized_products:
+        outcome = dict(outcome)
+        outcome["products"] = sanitized_products
+    products = sanitized_products
 
     summary = (
         f"Cliente MCP (`query_inventory_products`) devolvió {len(products)} producto(s)"
@@ -627,15 +708,19 @@ def lookup_inventory_node(
     return {
         "inventory_result": outcome,
         "sources_used": ["mcp_inventory"],
+        "triggered_guardrails": triggered,
         "trace": [step],
     }
 
 
-def retrieve_context_node(state: AgentState) -> dict[str, Any]:
-    """Nodo RAG: invoca `data.pipelines.rag.retrieve()` directamente sin duplicar lógica."""
+def retrieve_context_node(
+    state: AgentState, config: Optional[RunnableConfig] = None
+) -> dict[str, Any]:
+    """Nodo RAG: invoca `data.pipelines.rag.retrieve()` y sanitiza el contenido recuperado."""
     t0 = time.perf_counter()
     question = state["question"]
-    chunks = rag_pipeline.retrieve(query=question)
+    raw_chunks = rag_pipeline.retrieve(query=question)
+    chunks, inj_hit = sanitize_context_chunks(raw_chunks, thread_id=_get_thread_id(config))
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
@@ -646,6 +731,7 @@ def retrieve_context_node(state: AgentState) -> dict[str, Any]:
         output_preview={
             "source": "rag_knowledge",
             "chunks_count": len(chunks),
+            "sanitized_external_injection": inj_hit,
             "sources": [
                 {
                     "source_document": ch.get("source_document"),
@@ -659,6 +745,7 @@ def retrieve_context_node(state: AgentState) -> dict[str, Any]:
     return {
         "retrieved_context": chunks,
         "sources_used": ["rag_knowledge"],
+        "triggered_guardrails": ["external_content_sanitization"] if inj_hit else [],
         "trace": [step],
     }
 
@@ -702,29 +789,35 @@ def generate_answer_node(state: AgentState, config: Optional[RunnableConfig] = N
         )
 
     raw_answer = rag_pipeline.generate_answer(question=question, context=combined_context)
-    final_answer, pending_prop = _apply_memory_self_evaluation(
+    candidate_answer, pending_prop = _apply_memory_self_evaluation(
         state=state,
         base_answer=raw_answer,
         config=config,
     )
+    out_guard = validate_and_redact_output(candidate_answer, thread_id=_get_thread_id(config))
+    final_answer = out_guard.final_answer
+    if not out_guard.passed:
+        pending_prop = None
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="generate_answer",
         duration_ms=duration_ms,
-        summary="Respuesta generada con LLM y auto-evaluación de memoria",
+        summary="Respuesta generada con LLM, auto-evaluación y guardrails de salida",
         output_preview={
             "answer_length": len(final_answer),
             "answer_preview": final_answer[:160],
             "included_tool_data": bool(tool_summary),
             "included_memory_hits": len(memory_hits),
             "proposed_memory_key": pending_prop["memory_key"] if pending_prop else None,
+            "output_guardrails": out_guard.triggered_guardrails,
         },
     )
     return {
         "answer": final_answer,
         "pending_memory_proposal": pending_prop,
+        "triggered_guardrails": out_guard.triggered_guardrails,
         "error": None,
         "trace": [step],
     }
@@ -740,28 +833,32 @@ def generate_tool_answer_node(
     if memory_hits:
         raw_answer = f"{raw_answer}\n\n{_format_memory_block(memory_hits)}"
 
-    final_answer, pending_prop = _apply_memory_self_evaluation(
+    candidate_answer, pending_prop = _apply_memory_self_evaluation(
         state=state,
         base_answer=raw_answer,
         config=config,
     )
+    out_guard = validate_and_redact_output(candidate_answer, thread_id=_get_thread_id(config))
+    final_answer = out_guard.final_answer
     duration_ms = (time.perf_counter() - t0) * 1000.0
 
     step = make_trace_step(
         existing_trace=state.get("trace"),
         node="generate_tool_answer",
         duration_ms=duration_ms,
-        summary="Respuesta estructurada desde MCP + auto-evaluación de memoria",
+        summary="Respuesta estructurada desde MCP + auto-evaluación + guardrails de salida",
         output_preview={
             "answer_length": len(final_answer),
             "answer_preview": final_answer[:160],
             "included_memory_hits": len(memory_hits),
             "proposed_memory_key": pending_prop["memory_key"] if pending_prop else None,
+            "output_guardrails": out_guard.triggered_guardrails,
         },
     )
     return {
         "answer": final_answer,
         "pending_memory_proposal": pending_prop,
+        "triggered_guardrails": out_guard.triggered_guardrails,
         "error": None,
         "trace": [step],
     }
@@ -864,6 +961,38 @@ def memory_decision_only_node(state: AgentState) -> dict[str, Any]:
     }
 
 
+def guardrail_response_node(state: AgentState) -> dict[str, Any]:
+    """Nodo de contención del harness ante bloqueos de seguridad/alcance/autorización o redirecciones."""
+    t0 = time.perf_counter()
+    block = state.get("guardrail_block") or {}
+    answer = str(block.get("canned_response") or "Consulta fuera de alcance de TrackFlow CX.")
+    if state.get("memory_resolution_prefix"):
+        answer = f"{state['memory_resolution_prefix']}\n\n{answer}"
+
+    duration_ms = (time.perf_counter() - t0) * 1000.0
+    step = make_trace_step(
+        existing_trace=state.get("trace"),
+        node="guardrail_block",
+        duration_ms=duration_ms,
+        summary=(
+            f"Harness aplicó {block.get('decision', 'block')} "
+            f"[{block.get('failure_type', 'security')}] vía {block.get('triggered_guardrail')}"
+        ),
+        output_preview={
+            "decision": block.get("decision"),
+            "failure_type": block.get("failure_type"),
+            "triggered_guardrail": block.get("triggered_guardrail"),
+            "reason": block.get("reason"),
+            "answer_preview": answer[:160],
+        },
+    )
+    return {
+        "answer": answer,
+        "error": block.get("reason") if block.get("decision") != "casual_redirect" else None,
+        "trace": [step],
+    }
+
+
 def invalid_question_node(state: AgentState) -> dict[str, Any]:
     """Nodo de validación: detiene flujo si la pregunta está vacía."""
     t0 = time.perf_counter()
@@ -886,17 +1015,20 @@ def route_after_receive(
     state: AgentState,
 ) -> Literal[
     "memory_decision_only",
+    "guardrail_block",
     "lookup_incident",
     "lookup_inventory",
     "retrieve_context",
     "invalid_question",
 ]:
-    """Arista condicional inicial: enruta según validez, resolución de memoria y `route_plan`."""
+    """Arista condicional inicial: enruta según validez, memoria, harness y `route_plan`."""
     if not state.get("is_valid_question"):
         return "invalid_question"
     plan = state.get("route_plan") or ["rag"]
     if plan[0] == "memory_decision_only":
         return "memory_decision_only"
+    if plan[0] == "guardrail_block":
+        return "guardrail_block"
     if plan[0] == "incident_tool":
         return "lookup_incident"
     if plan[0] == "inventory_tool":
@@ -956,6 +1088,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
 
     workflow.add_node("receive_question", receive_question_node)
     workflow.add_node("memory_decision_only", memory_decision_only_node)
+    workflow.add_node("guardrail_block", guardrail_response_node)
     workflow.add_node("lookup_incident", lookup_incident_node)
     workflow.add_node("lookup_inventory", lookup_inventory_node)
     workflow.add_node("retrieve_context", retrieve_context_node)
@@ -971,6 +1104,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
         route_after_receive,
         {
             "memory_decision_only": "memory_decision_only",
+            "guardrail_block": "guardrail_block",
             "lookup_incident": "lookup_incident",
             "lookup_inventory": "lookup_inventory",
             "retrieve_context": "retrieve_context",
@@ -1005,6 +1139,7 @@ def build_support_agent_graph(checkpointer: Any | None = None) -> Any:
         },
     )
     workflow.add_edge("memory_decision_only", END)
+    workflow.add_edge("guardrail_block", END)
     workflow.add_edge("generate_answer", END)
     workflow.add_edge("generate_tool_answer", END)
     workflow.add_edge("tool_fallback", END)
@@ -1030,11 +1165,18 @@ def run_support_agent(
     mcp_access_token: str | None = None,
     mcp_httpx_client_factory: Any | None = None,
     memory_store: MemoryStore | None = None,
+    session_role: Literal["cx_agent", "customer"] = "cx_agent",
+    authorized_order_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Ejecuta el grafo compilado, inspecciona checkpoints y guarda el trace consultable."""
     graph = compiled_graph if compiled_graph is not None else compiled_support_agent
     active_thread_id = (thread_id or "").strip() or f"trace-{uuid.uuid4()}"
-    configurable: dict[str, Any] = {"thread_id": active_thread_id}
+    configurable: dict[str, Any] = {
+        "thread_id": active_thread_id,
+        "session_role": session_role,
+    }
+    if authorized_order_ids is not None:
+        configurable["authorized_order_ids"] = authorized_order_ids
     if mcp_url is not None:
         configurable["mcp_url"] = mcp_url
     if mcp_access_token is not None:
@@ -1050,6 +1192,7 @@ def run_support_agent(
     prior_values = prior_snap.values if prior_snap and prior_snap.values else {}
     prev_trace_len = len(prior_values.get("trace") or [])
     prev_sources_len = len(prior_values.get("sources_used") or [])
+    prev_guards_len = len(prior_values.get("triggered_guardrails") or [])
 
     final_state = graph.invoke(
         {
@@ -1062,6 +1205,8 @@ def run_support_agent(
             "pending_memory_proposal": None,
             "memory_resolution": None,
             "memory_resolution_prefix": None,
+            "guardrail_block": None,
+            "triggered_guardrails": [],
             "error": None,
             "trace": [],
             "sources_used": [],
@@ -1080,6 +1225,7 @@ def run_support_agent(
 
     turn_trace = list(final_state.get("trace", []))[prev_trace_len:]
     turn_sources = list(final_state.get("sources_used", []))[prev_sources_len:]
+    turn_guards = list(final_state.get("triggered_guardrails", []))[prev_guards_len:]
 
     result_payload: dict[str, Any] = {
         "thread_id": active_thread_id,
@@ -1087,6 +1233,7 @@ def run_support_agent(
         "answer": final_state.get("answer", ""),
         "error": final_state.get("error"),
         "sources_used": turn_sources,
+        "triggered_guardrails": turn_guards,
         "pending_memory_proposal": final_state.get("pending_memory_proposal"),
         "memory_resolution": final_state.get("memory_resolution"),
         "checkpoints_count": len(history_snapshots),
